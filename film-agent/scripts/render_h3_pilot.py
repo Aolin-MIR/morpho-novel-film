@@ -125,11 +125,11 @@ def main(argv=None):
                 raise SystemExit('ComfyUI has not registered the requested H3 weights.')
             time.sleep(12)
         identifier = str(uuid.uuid4())
-        with state.open('x') as file:
-            payload = {'id':identifier,'preview':preview,'inputs':inputs,'submitted_prompt':prompt}
-            if plan is not None:
-                payload.update(continuity_skill=plan, base_prompt_sha256=sha256(original_prompt.encode()).hexdigest())
-            json.dump(payload, file, ensure_ascii=False)
+        from media_harness_shared.long_tasks import register_backend_receipt
+        payload = {'id':identifier,'preview':preview,'inputs':inputs,'submitted_prompt':prompt}
+        if plan is not None:
+            payload.update(continuity_skill=plan, base_prompt_sha256=sha256(original_prompt.encode()).hexdigest())
+        register_backend_receipt(state, payload)
         refs = ['data:image/;base64,' + base64.b64encode(image.read_bytes()).decode('ascii')
                 for image in args.reference]
         try:
