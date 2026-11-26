@@ -83,8 +83,10 @@ def preflight(shot, duration):
         start, end = beat['window']
         if not start <= lead < peak <= end:
             raise ValueError('戏剧重音必须在能看到的主要动作窗口内。')
+    performance_window = None
     if 'performance' in plan:
-        start, end = physical_performance(plan['performance'], duration)
+        performance_window = physical_performance(plan['performance'], duration)
+        start, end = performance_window
         lead, tail = beat['window']
         if not lead <= start < end <= tail:
             raise ValueError('接触、发力和完成动作须在能验证的画面窗口内。')
@@ -97,6 +99,29 @@ def preflight(shot, duration):
         if start < prior_end or not start <= cue['at'] < end:
             raise ValueError('同期对白需按各自说话时间排开，并包含预定开口点。')
         prior_end = end
+
+    if 'take_focus' in plan:
+        focus = plan['take_focus']
+        if not isinstance(focus, dict) or set(focus) != {'kind', 'visible', 'window'}:
+            raise ValueError('重点拍法须写可见证据、时窗和拍摄类型。')
+        text(focus['visible'], '焦点证据')
+        start, end = interval(focus['window'], duration, '焦点证据')
+        lead, tail = beat['window']
+        if not lead <= start < end <= tail:
+            raise ValueError('焦点证据须落在该镜的可用动作区间。')
+        kind = focus['kind']
+        if kind == 'physical':
+            if cues or performance_window is None:
+                raise ValueError('接触或发力镜须有身体动作，完整对白另拍。')
+            if not performance_window[0] <= start < end <= performance_window[1]:
+                raise ValueError('接触证据须落在身体动作的时间窗。')
+        elif kind == 'dialogue':
+            if not cues or any(cue['picture'] != cues[0]['picture'] for cue in cues):
+                raise ValueError('口型重点镜须只有一位场内发声者，可用反打给对方。')
+            if not start <= cues[0]['window'][0] or not cues[-1]['window'][1] <= end:
+                raise ValueError('保留口型的时间窗须覆盖完整原生对白。')
+        else:
+            raise ValueError('重点拍法须为 physical 或 dialogue。')
 
     effect = plan.get('effect')
     if effect is not None:

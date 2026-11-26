@@ -3,7 +3,7 @@
 from math import isfinite
 
 from film_cut_methods import validate_plan
-from film_style_router import LONG_TAKES, route_scene
+from film_style_router import CAMERA_METHODS, LONG_TAKES, route_scene
 
 PALETTE_SLOTS = ('world', 'subject', 'signal')
 SHOT_FIELDS = ('blocking', 'camera_motive', 'optical_change', 'text_prop', 'cut_anchor', 'music_reason')
@@ -31,14 +31,14 @@ def section(row, key, fields):
     return {name: field(raw, name) for name in fields}
 
 
-def camera_plan(raw, route, duration):
+def camera_plan(raw, duration):
     if not isinstance(raw, dict):
         raise ValueError('导演规格缺少可执行的运镜计划。')
     if type(duration) not in (int, float) or not isfinite(duration) or duration <= 0:
         raise ValueError('运镜计划需要有效的镜头时长。')
     method = field(raw, 'method')
-    if method not in route['camera_options']:
-        raise ValueError(f'运镜方法 {method} 与当前剧情功能不符。')
+    if method not in CAMERA_METHODS:
+        raise ValueError(f'运镜方法 {method} 未登记。')
     interval = raw.get('stages')
     long_take = method in LONG_TAKES
     if not isinstance(interval, list) or not (3 if long_take else 2) <= len(interval) <= 5:
@@ -54,7 +54,7 @@ def camera_plan(raw, route, duration):
         last = at
     if stages[0]['at'] != 0 or (long_take and (duration < 7 or last < duration * .6)):
         raise ValueError('运镜从开镜开始。长镜要保留至少 7 秒且末段要覆盖收束。')
-    return {'method': method, 'instruction': route['camera_options'][method],
+    return {'method': method, 'instruction': CAMERA_METHODS[method],
             'why': field(raw, 'why'), 'stages': stages, 'long_take': long_take}
 
 
@@ -78,10 +78,14 @@ def bind_direction_shots(shots, value, profile, previous=None, *, require_plan=F
         route = route_scene(profile['genre'], row.get('purpose'))
         signal, music = field(row, 'signal'), field(row, 'music')
         staged = row.get('roles')
-        if (signal not in motifs or music not in ('score', 'space')
-                or not isinstance(staged, dict) or not staged
-                or any(key not in roles for key in staged)):
-            raise ValueError(f'第 {i} 镜的信号色、角色原型或声音安排无效。')
+        if signal not in motifs:
+            raise ValueError(f'第 {i} 镜 signal 未使用已登记的键：{", ".join(motifs)}。')
+        if music not in ('score', 'space'):
+            raise ValueError(f'第 {i} 镜 music 仅接受 score 或 space。')
+        if not isinstance(staged, dict):
+            raise ValueError(f'第 {i} 镜 roles 须为对象。没有可见角色时可为空。')
+        if any(key not in roles for key in staged):
+            raise ValueError(f'第 {i} 镜 roles 含未登记的键，允许的键：{", ".join(roles)}。')
         event = row.get('signal_event')
         if not isinstance(event, str):
             raise ValueError(f'第 {i} 镜没有提供色彩变化字段。')
@@ -93,14 +97,16 @@ def bind_direction_shots(shots, value, profile, previous=None, *, require_plan=F
             if require_plan or name in row:
                 bound[name] = section(row, name, fields)
         if require_plan or 'camera_plan' in row:
-            bound['camera_plan'] = camera_plan(row.get('camera_plan'), route, shot.get('clip_seconds'))
+            bound['camera_plan'] = camera_plan(row.get('camera_plan'), shot.get('clip_seconds'))
         edit = row.get('editorial_join')
-        if require_plan and previous is not None and edit is None:
-            raise ValueError(f'第 {i} 镜必须给出切入理由和可见的前后证据。')
         if edit is not None:
             if previous is None:
                 raise ValueError('首镜无需填写入镜剪辑。')
             bound['editorial_join'] = validate_plan(edit)
+        if trial := row.get('cut_trial'):
+            if previous is None or not isinstance(trial,str) or not 0<len(trial.strip())<=280:
+                raise ValueError('实剪试验须绑定一个实际入镜并指明观众应读到的变化。')
+            bound['cut_trial']=trial.strip()
         if row.get('effect_design') is not None:
             if not shot.get('spectacle'):
                 raise ValueError('特效设计须依附本镜已登记的奇观和剧情结果。')
@@ -187,7 +193,7 @@ DIRECTION_REQUEST = (
     '只有光源、道具或人物的可见动作'
     '可以改变强调色。沿用上镜 signal 时 signal_event 填空，否则明确写画面触发点。全片首镜填空。'
     'blocking 写人、布景的相对位置、遮挡和运动，允许中轴构图，但禁止镜像复制同一人和整套布景。'
-    'roles 只为本镜可见角色或群体指定原型和一个与布景或其他人物的可见关系，使用 profile.roles 提供的键。'
+    'roles 只写可见角色或群体与空间的关系，使用 profile.roles 提供的键，空镜用空对象。'
     'camera_motive 写何时启停和为了让观众看见什么。optical_change 写景深、光学变形或视觉变换的触发与后果，'
     '无渐变则写需要稳定的光学关系。text_prop 写需后期排版的实际文字和承载物，或明确无需文字。'
     'cut_anchor 要写该镜最后观众注意哪个实物或动作、它在画面什么位置，以及下镜如何接住。'
@@ -205,6 +211,8 @@ DIRECTION_REQUEST = (
     '有时序跳转使用 temporal-handoff，指出观众曾见过的物证、改变后的可见状态与现在时的未完成动作。'
     '视觉提示来自形状、光位、磨损、站位或动作，不可只写年代字幕或由旁白宣告。'
     '选择需证据的方法时，按 cut_evidence 提供字段。graphic-match 需 exit_xy 和 entry_xy。全片首镜留空。'
+    '某个重要切点有可验证的声画表达机会时，用可选 cut_trial 写希望成片实现的具体读法，'
+    '供实际剪辑接出后取证试切。普通剪口或首镜留空。去掉会丢什么，写在目标里。'
     '奇观可选 effect_design，从 effect_routes 选择执行方式。只在情节值得的地方给效果，写清具体材质的成因、'
     '表面细节尺度、接触阴影/反射/散射/遮挡等环境响应、受保护的对象和效果结束后的状态。'
     '需要程序合成时如实填 code-layer 或 code-shot，给后期留下带光方向及运动的底板。'
@@ -216,13 +224,13 @@ DIRECTION_REQUEST = (
     '"camera_plan":{"method":"…","why":"…","stages":[{"at":0,"action":"…","camera":"…"}]},'
     '"light_plan":{"source":"…","direction":"…","fill":"…","tonal_detail":"…"},'
     '"framing_plan":{"camera_position":"…","optical_axis":"…","focal_subject":"…","secondary_read":"…","negative_space":"…"},'
-    '"editorial_join":null 或 {"method":"…","before":"…","after":"…","reason":"…","evidence":{}},'
+    '"cut_trial":null 或 "取实片试切的具体目标","editorial_join":null 或 {"method":"…","before":"…","after":"…","reason":"…","evidence":{}},'
     '"effect_design":null 或 {"route":"…","physics":"…","texture":"…","interaction":"…","protected":"…","last_state":"…"}}]}。'
 )
 
 
 def validate_music_direction(rows, shots):
     marks = {index for cue in rows for index in range(cue['first'], cue['last'] + 1)}
-    expected = {index for index, shot in enumerate(shots, 1) if shot['direction']['music'] == 'score'}
-    if marks != expected:
+    known = {index:shot['direction']['music'] for index,shot in enumerate(shots,1) if 'direction' in shot}
+    if any((index in marks)!=(mode=='score') for index,mode in known.items()):
         raise ValueError('实际配乐须逐镜遵循导演的进场、退出和现场声留白。')

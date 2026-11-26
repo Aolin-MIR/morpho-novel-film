@@ -10785,6 +10785,127 @@
       ],
       "classification_status": "confirmed",
       "classification_basis": "地点、双拱和砖缘基本稳定。先见左路的红色向岔口退去，再见右道近端约 2.25 秒明显变红。人物在岔前先调整站姿，之后明确迈向右道，末段脚确实踏上红砖。左路仍灰，两处拱口仍开。"
+    },
+    {
+      "id": "illustration-to-motion",
+      "method_id": "20",
+      "related_method_ids": [
+        "62"
+      ],
+      "title": "插画定格到原镜动作",
+      "scope": "single-scene-tested",
+      "priority": "standard",
+      "production": "cpu-edit",
+      "execution_tool": "film-art-transition",
+      "keywords": [
+        "静帧转视频",
+        "漫画转实拍",
+        "油画转实拍",
+        "复古转实拍",
+        "章节切换",
+        "动作前停顿",
+        "记忆回到当下",
+        "illustration-to-motion"
+      ],
+      "narrative_need": "先凝住一个值得观众看清的画面，再让原镜的动作和现场声把观众带回当下。",
+      "mechanism_scope": "同构图定格。让原镜从静止逐渐复动，在同一姿态的画面上撤掉美术描绘，到实际触发时恢复原片时钟。",
+      "required_conditions": [
+        {
+          "key": "matched-motion-plate",
+          "check": "有该动作实际开始前的一段连续底片，静帧和动作能承接同一空间与物体。",
+          "keywords": [
+            "同构图连续底片",
+            "原镜入点",
+            "定格与原镜对位"
+          ]
+        },
+        {
+          "key": "motivated-still-beat",
+          "check": "可说明定格如何标记章节、主观停顿或记忆回到当下。",
+          "keywords": [
+            "章节开场",
+            "明确主观停顿",
+            "动作前节拍"
+          ]
+        }
+      ],
+      "avoid_conditions": [
+        {
+          "key": "visible-continuous-dialogue",
+          "check": "定格和复动期间有清楚可见的同期嘴型。",
+          "keywords": [
+            "同期嘴型进行中",
+            "完整同期对白进行中"
+          ]
+        },
+        {
+          "key": "unregistered-replacement-image",
+          "check": "外部插画与演员、道具或空间结构对不上。",
+          "keywords": [
+            "两张图关键位置不一致",
+            "身份道具参考冲突"
+          ]
+        }
+      ],
+      "adaptable_parameters": [
+        "复古、漫画或油画材质",
+        "停顿与复动间距",
+        "同机位画幅锚点",
+        "动作原触发后的二维短光迹"
+      ],
+      "common_scene_uses": [
+        "以印刷或油画打开章节",
+        "先看清某人作出选择的一瞬",
+        "让一页记忆进入当下"
+      ],
+      "verified_result": "《猫城记》油画海湾和漫画攀树的逐帧合成。第二轮保留船身和手臂单一轮廓，收镜回到原片动作。复古样片另验证短光迹结束后回到原画。",
+      "unverified_claims": [
+        "独立生成且人物关键比例变化的插画仍须逐镜配准",
+        "实际电影开火情节里的声音和遮挡需用生产底片复验"
+      ],
+      "edit_timeline": {
+        "engine": "film-art-transition",
+        "mode": "same-pose-material-release",
+        "audio": "同一拍摄底片现场声；确定动作音效在原时钟内"
+      },
+      "directions": [
+        "主观时间",
+        "章节转场",
+        "插画定格"
+      ],
+      "classification_status": "confirmed",
+      "classification_basis": "同一实际镜头的二次试剪，按此前船身与手臂双影复验；只登记所列试片中成立的过渡。",
+      "evidence": {
+        "study_id": "cat-country-illustration-to-motion",
+        "master_sha256": "75638e928489eea5c2eada1b79671b93b3a8074ce1ce708a9ef9690a098729b2",
+        "master_path": "artifacts/cat-country/58b60334fee6efae7ad7ab2f/transition.mp4",
+        "moments": [
+          {
+            "seconds": 0,
+            "observation": "油画帧保留原海湾和船身位置"
+          },
+          {
+            "seconds": 0.75,
+            "observation": "原浪与船身开始恢复，同一轮廓内撤掉油画层"
+          },
+          {
+            "seconds": 1.92,
+            "observation": "结束过渡，恢复真实原镜时钟"
+          }
+        ],
+        "variants": [
+          {
+            "style": "comic",
+            "job": "0342a1f7aba61005ab2be935",
+            "sha256": "2fe512055fc43a7a7c5b003b2eaf98ea7b28b5c08759bed421a857a8bd4ba0ee"
+          },
+          {
+            "style": "retro-with-short-trace",
+            "job": "8a17b639b0755196a36ec1b8",
+            "sha256": "c2dc194358b16a74f86e198b968ecaedf2e94546350efaaad6d12d5a156c064e"
+          }
+        ]
+      }
     }
   ],
   "negative_evidence": [

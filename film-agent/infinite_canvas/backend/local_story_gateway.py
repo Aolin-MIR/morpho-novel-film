@@ -3,11 +3,13 @@ import json
 import logging
 import os
 import uuid
+from hashlib import sha256
 from pathlib import Path
 
 import httpx
 
 from film_experience import CURRENT as FILM_EXPERIENCE
+import film_job_debug
 
 URL = 'https://aimemodeldev.myhexin.com/litellm/v1/chat/completions'
 DSW_URL = 'https://internal-idc-equ.ainvest.com/ind/iwc-aime-model/litellm/v1/chat/completions'
@@ -28,12 +30,25 @@ class InterruptedStream(RuntimeError):
     pass
 
 
+class StoryTransportError(RuntimeError):
+    def __init__(self, trace_id):
+        super().__init__('本机文本网关连接中断，未收到完整结果。')
+        self.trace_id = trace_id
+
+
 class StoryPolicyBlocked(RuntimeError):
     def __init__(self, trace_id, signal):
         super().__init__('内容审核拦截，需确认后续呈现方式。')
         self.trace_id = trace_id
         self.signal = signal
         self.checkpoint = None
+
+
+class StoryOutputFormat(RuntimeError):
+    def __init__(self, trace_id, max_tokens):
+        super().__init__('文本网关结束输出，但结果不是有效的 JSON。')
+        self.trace_id = trace_id
+        self.max_tokens = max_tokens
 
 
 class StoryOutputLimit(RuntimeError):
@@ -66,20 +81,48 @@ def enabled():
 
 
 def on_dsw():
-    return os.environ.get('MORPHO_STORY_RUNTIME') == 'dsw'
+    return os.environ.get('MORPHO_STORY_RUNTIME') in {'dsw','dsw-local'}
+
+
+def dsw_local():
+    return os.environ.get('MORPHO_STORY_RUNTIME') == 'dsw-local'
+
+
+def active_model(model=MODEL, *, visual=False):
+    if on_dsw():
+        from media_harness_shared.model_policy import model_for
+
+        return model_for()
+    return model
 
 
 def available():
     if not enabled():
         return False
+    if dsw_local():
+        return True
     if on_dsw():
         return bool(os.environ.get('LITELLM_API_KEY', '').strip())
     return KEY_FILE.is_file()
 
 
-def generate_json(prompt, max_tokens, *, images=(), model=MODEL):
+def generate_json(prompt, max_tokens, *, images=(), model=MODEL, repeated_prefix=None, cache_scope=None, routing=None):
+    model = active_model(model)
     if model not in {MODEL, SOL_MODEL}:
         raise ValueError('未登记的电影制作模型。')
+    if dsw_local():
+        from film_local_inference import ask
+
+        prefix = [repeated_prefix] if repeated_prefix else []
+        if (experience := FILM_EXPERIENCE.get()) is not None:
+            prefix.append('按制作阶段使用以下经验。未经确认的候选方法不能作为实拍事实。\n'
+                          + json.dumps(experience,ensure_ascii=False))
+        full_prompt = '\n'.join([*prefix,prompt])
+        film_job_debug.save('model-request',{'model':model,'text':full_prompt,
+                                              'max_tokens':max_tokens,'image_count':len(images)})
+        answer, proof = ask(full_prompt,max_tokens,images=images)
+        film_job_debug.save('model-response',{**proof,'output':answer})
+        return answer
     if not available():
         raise RuntimeError('本机尚未配置小说分镜的文本密钥。')
     key = (os.environ['LITELLM_API_KEY'] if on_dsw() else KEY_FILE.read_text(encoding='utf-8')).strip()
@@ -90,6 +133,18 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL):
     if experience is not None:
         messages.append({'role':'developer', 'content':'按当前制作阶段使用下列经验。候选方法的缺项与冲突未经确认，不可把它们当作已完成的实拍。\n'
                          + json.dumps(experience, ensure_ascii=False)})
+    cacheable=on_dsw() and model==MODEL and not images and repeated_prefix and cache_scope
+    if repeated_prefix:
+        if cacheable:
+            messages.append({'role':'user','content':[{'type':'text','text':repeated_prefix,
+                                                       'prompt_cache_breakpoint':{'mode':'explicit'}}]})
+        else:
+            prompt=repeated_prefix+'\n'+prompt
+    source_prompt=prompt if isinstance(prompt,str) else [
+        item for item in prompt if item.get('type')=='text']
+    film_job_debug.save('model-request',{'model':model,'text':source_prompt,'max_tokens':max_tokens,
+                                         'image_count':len(images),
+                                         **({'stable_prefix':repeated_prefix} if cacheable else {})})
     if images:
         prompt = [{'type': 'text', 'text': prompt}, *[
             {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,' + encoded}}
@@ -100,15 +155,27 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL):
         'model': model, 'stream': True, 'max_tokens': max_tokens,
         'messages': messages,
     }
+    if on_dsw() and model==MODEL:
+        payload['stream_options']={'include_usage':True}
+        # Explicit mode leaves mutable one-shot suffixes unmarked.
+        payload['prompt_cache_options']={'mode':'explicit'}
+        if not images:
+            payload['response_format']={'type':'json_object'}
+        if cacheable:
+            settings=json.dumps([model,cache_scope,messages[:-1]],ensure_ascii=False,sort_keys=True)
+            payload['prompt_cache_key']='morpho-'+sha256(settings.encode()).hexdigest()[:40]
     attempts = 1 if model == SOL_MODEL else 2
     for attempt in range(attempts):
         trace_id = str(uuid.uuid4())
         try:
-            return _stream_json(payload, key, trace_id)
+            result=_stream_json(payload,key,trace_id)
+            film_job_debug.save('model-response',{'model':model,'trace':trace_id,'output':result})
+            return result
         except (InterruptedStream, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            film_job_debug.record('transport-interrupted',trace=trace_id,error_type=type(exc).__name__)
             LOGGER.warning('Novel text stream interrupted: trace=%s type=%s', trace_id, type(exc).__name__)
             if attempt + 1 == attempts:
-                raise RuntimeError('本机文本网关连接中断，未收到完整结果。') from exc
+                raise StoryTransportError(trace_id) from exc
 
 
 def _stream_json(payload, key, trace_id):
@@ -140,7 +207,17 @@ def _stream_json(payload, key, trace_id):
                 event = line[5:].strip()
                 if event == '[DONE]':
                     break
-                data = json.loads(event)
+                try:
+                    data = json.loads(event)
+                except json.JSONDecodeError as exc:
+                    raise InterruptedStream('invalid stream event') from exc
+                if isinstance(data.get('usage'),dict):
+                    usage=data['usage']
+                    detail=usage.get('prompt_tokens_details') or {}
+                    film_job_debug.record('model-usage',trace=trace_id,model=payload['model'],
+                        input_tokens=usage.get('prompt_tokens'),output_tokens=usage.get('completion_tokens'),
+                        cache_read_tokens=detail.get('cached_tokens'),
+                        cache_write_tokens=detail.get('cache_write_tokens',detail.get('cache_creation_tokens')))
                 if data.get('error'):
                     error = data['error']
                     signal = policy_signal(error)
@@ -158,16 +235,19 @@ def _stream_json(payload, key, trace_id):
                     if finish == 'content_filter':
                         raise StoryPolicyBlocked(trace_id, finish)
         if finish is None:
+            film_job_debug.save('incomplete-model-output',{'trace':trace_id,'content':''.join(parts)})
             raise InterruptedStream('stream ended without a finish reason')
         if finish == 'length':
-            raise StoryOutputLimit(trace_id, payload['max_tokens'])
+            film_job_debug.save('truncated-model-output',{'trace':trace_id,'content':''.join(parts)})
+            raise StoryOutputLimit(trace_id,payload['max_tokens'])
         if finish != 'stop':
             reported = finish if finish in {'length', 'content_filter', 'tool_calls'} else 'unknown'
             raise RuntimeError(f'本机文本网关未返回完整分镜（{reported}）。')
         result = json.loads(''.join(parts).strip().removeprefix('```json').removesuffix('```').strip())
     except json.JSONDecodeError as exc:
-        LOGGER.warning('Invalid JSON from novel text stream: trace=%s', trace_id)
-        raise InterruptedStream('本机文本网关返回的 JSON 不完整。') from exc
+        film_job_debug.save('invalid-model-output',{'trace':trace_id,'content':''.join(parts)})
+        LOGGER.warning('Invalid completed JSON from novel text stream: trace=%s', trace_id)
+        raise StoryOutputFormat(trace_id, payload['max_tokens']) from exc
     if not isinstance(result, dict):
         raise ValueError('文本网关没有返回完整制作方案。')
     return result

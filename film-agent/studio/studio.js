@@ -10,6 +10,8 @@ const labels = {queued:'待制作', running:'制作中', completed:'已生成', 
 const chinaTime = new Intl.DateTimeFormat('zh-CN', {timeZone:'Asia/Shanghai', hour:'2-digit', minute:'2-digit', hour12:false});
 const detailArea = el('shot-detail');
 let journalKey = '';
+let checklistKey = '';
+let updating = false;
 
 function statusOf(row) { return row.received ? 'received' : row.state; }
 function describe(field, value) {
@@ -19,7 +21,7 @@ function describe(field, value) {
 function selectView(next) {
   view = next;
   document.querySelectorAll('[data-view]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === next)));
-  for (const key of ['shots','scripts','notes','methods']) el(key).hidden = key !== next;
+  for (const key of ['shots','checklist','scripts','notes','methods']) el(key).hidden = key !== next;
   if (next === 'methods') showMethods();
 }
 function showScripts(films) {
@@ -36,6 +38,65 @@ function showScripts(films) {
     heading.append(open);
     article.append(make('small', film.edition), heading);
     return article;
+  }));
+}
+
+function showChecklist(runs) {
+  const list = el('book-checklist');
+  const versions = runs.filter(run => run.checklist);
+  const open = new Set([...list.querySelectorAll('details[data-edition][open]')].map(item => item.dataset.edition));
+  const key = JSON.stringify([book,versions]);
+  if (key === checklistKey) return;
+  checklistKey = key;
+  if (!versions.length) {
+    list.replaceChildren(make('p', '完成分镜后，可查看各场的制作清单。'));
+    return;
+  }
+  list.replaceChildren(...versions.map(run => {
+    const entry = make('article', undefined, 'article');
+    entry.append(make('h3', run.edition));
+    const stages = make('ul', undefined, 'production-progress');
+    for (const phase of run.checklist.stages) {
+      const item = make('li');
+      item.append(make('strong', phase.title), make('span', phase.state));
+      stages.append(item);
+    }
+    entry.append(stages);
+    const details = make('details');
+    details.dataset.edition = run.checklist.scenes_url;
+    const scenes = make('div');
+    details.append(make('summary', '查看各场'), scenes);
+    details.addEventListener('toggle', async () => {
+      if (!details.open) return;
+      const previouslyLoaded = scenes.children.length > 0;
+      if (!previouslyLoaded) scenes.replaceChildren(make('p', '正在读取各场进度…'));
+      try {
+        const response = await fetch(run.checklist.scenes_url, {cache:'no-store'});
+        if (!response.ok) throw new Error('无法读取制作清单');
+        const data = await response.json();
+        scenes.replaceChildren(...data.map(scene => {
+          const section = make('details');
+          section.append(make('summary', scene.title));
+          if (scene.purpose) section.append(make('p', scene.purpose));
+          const shots = make('ul', undefined, 'production-progress');
+          for (const unit of scene.units) {
+            const item = make('li');
+            const title = make('strong', unit.title);
+            item.append(title, make('span', unit.status));
+            if (unit.priority) title.append(make('small', unit.priority));
+            shots.append(item);
+          }
+          section.append(shots);
+          return section;
+        }));
+        if (!data.length) scenes.replaceChildren(make('p', '正在确定各场拍摄内容。'));
+      } catch {
+        scenes.replaceChildren(make('p', '暂时无法读取各场，请收起后重试。'));
+      }
+    });
+    details.open = open.has(details.dataset.edition);
+    entry.append(details);
+    return entry;
   }));
 }
 
@@ -59,6 +120,15 @@ function showBook() {
   el('book-title').textContent = current.title;
   el('book-intent').textContent = current.intent;
   el('hero-art').hidden = book !== 'shouhuo';
+  const progress = el('production-progress');
+  progress.replaceChildren(...(current.productions || []).map(run => {
+    const status = Number.isInteger(run.total) && run.total > 0
+      ? run.stage + ' ' + run.completed + '/' + run.total : run.stage;
+    const item = make('li');
+    item.append(make('strong', run.edition), make('span', status));
+    return item;
+  }));
+  progress.hidden = !progress.children.length;
   const takes = current.jobs.filter(shot => shot.kind === 'render');
   el('counters').replaceChildren(...[
     ['待拍',takes.filter(shot => shot.state === 'queued').length],
@@ -78,6 +148,7 @@ function showBook() {
   }));
   watch.hidden = !current.screenings.length;
   showShots();
+  showChecklist(current.productions || []);
   showScripts(current.scripts || []);
   const timeline = el('journal');
   const currentJournal = JSON.stringify([book,current.records]);
@@ -247,6 +318,8 @@ function showMethods() {
   }
 }
 async function update() {
+  if (updating) return;
+  updating = true;
   try {
     const response = await fetch('/api/state',{cache:'no-store'});
     if (!response.ok) throw Error();
@@ -258,6 +331,8 @@ async function update() {
   } catch {
     el('live').textContent = '连接中断 · 等待同步';
     el('live').classList.add('stale');
+  } finally {
+    updating = false;
   }
 }
 document.querySelectorAll('[data-view]').forEach(b => {b.onclick=() => selectView(b.dataset.view);});

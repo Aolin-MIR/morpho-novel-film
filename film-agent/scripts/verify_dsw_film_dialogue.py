@@ -12,8 +12,10 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
 from film_speech import mandarin_word_match, normalized_words
+from media_segments import rounded_last_frame
 
 REMOTE = '/mnt/AIRSSD/user_workspace/liaolin2'
+REVIEW_ARCHIVE=Path('/mnt/AIRHDD/user_workspace/liaolin2/morpho-film-screenings')
 TRANSCRIBE = r"""
 import base64
 import json
@@ -36,22 +38,31 @@ with TemporaryDirectory(prefix='film-transcribe-', dir=workspace) as directory:
     wav.write_bytes(recording)
     rows = model.generate(input=str(wav), language='zh', use_itn=True, cache={}, batch_size_s=30)
     text = rich_transcription_postprocess(rows[0]['text'])
-print('FILM_TRANSCRIPT ' + json.dumps(text, ensure_ascii=True), flush=True)
+terms, expected = json.loads(sys.argv[2])
+entry = {'text':text}
+if terms:
+    sys.path.insert(0,str(base/'morpho-personal/film-agent/code/infinite_canvas/backend'))
+    from film_speech import approved_term_evidence
+    from pypinyin import lazy_pinyin, Style
+    entry['approved_term_evidence'] = approved_term_evidence(
+        expected,text,terms,lambda words:lazy_pinyin(words,style=Style.TONE3,neutral_tone_with_five=True))
+print('FILM_TRANSCRIPT ' + json.dumps(entry, ensure_ascii=True), flush=True)
 """
 
 
-def verify(media, expected, start, end, control_socket, *, on_dsw=False):
-    if not normalized_words(expected):
-        raise ValueError('请输入需要核对的台词。')
+def verify(media, expected, start, end, control_socket, *, on_dsw=False, expect_no_dialogue=False, approved_terms=()):
+    if bool(normalized_words(expected)) == expect_no_dialogue:
+        raise ValueError('请选择核查具体台词或核查无对白。')
     media = media.resolve(strict=True)
-    duration = float(subprocess.check_output(
-        ['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', str(media)],
-        text=True, timeout=15).strip())
+    info=json.loads(subprocess.check_output(
+        ['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(media)],text=True,timeout=15))
+    duration=float(info['format']['duration'])
     # Whole-source receipts conservatively protect all the original pauses.
     if end is None:
         end = duration
     if (not all(math.isfinite(t) for t in (start, end, duration))
-            or not 0 <= start < end <= duration or end - start > 30):
+            or not 0<=start<end or end-start>30
+            or end>duration and not rounded_last_frame(info['streams'],duration,end)):
         raise ValueError('对白审看须在原片范围内，并且不超过 30 秒。')
     # Decode before seeking so AAC edit boundaries use decoded sample timestamps.
     args = ['ffmpeg', '-v', 'error', '-nostdin', '-xerror', '-i', str(media),
@@ -66,16 +77,18 @@ def verify(media, expected, start, end, control_socket, *, on_dsw=False):
         'morpho-h3/tools/image-deps'))
     settings = {'CUDA_VISIBLE_DEVICES': '', 'OMP_NUM_THREADS': '4', 'HF_HUB_OFFLINE': '1',
                 'TRANSFORMERS_OFFLINE': '1', 'PYTHONPATH': runtime}
+    glossary=json.dumps([list(approved_terms),expected],ensure_ascii=True)
     if on_dsw:
         base = Path(REMOTE)
-        if base.resolve(strict=True) != base or not media.is_relative_to(base):
-            raise ValueError('转写输入须位于 DSW 个人工作区。')
+        own_archive=media.is_relative_to(REVIEW_ARCHIVE) and media.stat().st_uid==os.getuid()
+        if base.resolve(strict=True)!=base or not (media.is_relative_to(base) or own_archive):
+            raise ValueError('转写输入须来自个人工作区或个人展映归档。')
         interpreter = (base / 'morpho-h3/tools/h3-image-python').read_text().strip()
-        command = ['nice', '-n', '10', interpreter, '-c', TRANSCRIBE, REMOTE]
+        command = ['nice', '-n', '10', interpreter, '-c', TRANSCRIBE, REMOTE, glossary]
         env = {**os.environ, **settings}
     else:
         base = shlex.quote(REMOTE)
-        run = shlex.join(['-c', TRANSCRIBE, REMOTE])
+        run = shlex.join(['-c', TRANSCRIBE, REMOTE, glossary])
         assignments = ' '.join(f'{key}={shlex.quote(value)}' for key, value in settings.items())
         remote = (f'test "$(realpath {base})" = {base} && export {assignments} && '
                   f'nice -n 10 "$(cat {base}/morpho-h3/tools/h3-image-python)" {run}')
@@ -90,15 +103,23 @@ def verify(media, expected, start, end, control_socket, *, on_dsw=False):
     lines = [line[len(marker):] for line in worker.stdout.decode('utf-8').splitlines() if line.startswith(marker)]
     if len(lines) != 1:
         raise ValueError('CPU转写未返回唯一结果。')
-    transcript = json.loads(lines[0])
+    entry = json.loads(lines[0])
+    transcript = entry['text']
+    term_observations = entry.get('approved_term_evidence') or []
     digest = sha256()
     with media.open('rb') as source:
         for chunk in iter(lambda: source.read(1024 * 1024), b''):
             digest.update(chunk)
-    match = mandarin_word_match(expected, transcript)
+    if expect_no_dialogue:
+        match = 'no_dialogue_detected' if not normalized_words(transcript) else 'unexpected_speech'
+    else:
+        match = mandarin_word_match(expected, transcript)
+        if match=='mismatch' and term_observations:
+            match='approved_term_homophone'
     return {'file': media.name, 'sha256': digest.hexdigest(), 'model': 'SenseVoice',
             'start_seconds': start, 'end_seconds': end, 'expected': expected, 'transcript': transcript,
-            'exact': match == 'exact', 'word_match': match}
+            'exact': match in {'exact','no_dialogue_detected'}, 'word_match': match,
+            'expect_no_dialogue': expect_no_dialogue,'approved_term_evidence':term_observations}
 
 
 if __name__ == '__main__':
@@ -109,8 +130,10 @@ if __name__ == '__main__':
     parser.add_argument('--start', type=float, default=0)
     parser.add_argument('--end', type=float)
     parser.add_argument('--control-socket')
+    parser.add_argument('--expect-no-dialogue', action='store_true')
     args = parser.parse_args()
-    proof = verify(args.media, args.expected, args.start, args.end, args.control_socket)
+    proof = verify(args.media, args.expected, args.start, args.end, args.control_socket,
+                   expect_no_dialogue=args.expect_no_dialogue)
     result = json.dumps(proof, ensure_ascii=False, indent=2) + '\n'
     temporary = args.receipt.with_suffix('.part')
     temporary.write_text(result, encoding='utf-8')

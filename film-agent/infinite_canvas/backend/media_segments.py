@@ -1,5 +1,7 @@
 """Shared FFmpeg preparation of one always independently cuttable video segment."""
 from pathlib import Path
+from fractions import Fraction
+from math import isclose
 from tempfile import TemporaryDirectory
 import argparse
 import hashlib
@@ -8,6 +10,25 @@ import re
 import shutil
 import subprocess
 import sys
+
+
+def last_video_frame_boundary(streams):
+    video=next(stream for stream in streams if stream['codec_type']=='video')
+    return int(video['nb_frames'])/24
+
+
+def rounded_last_frame(streams, container_duration, end):
+    """Decide whether this is the actual last video frame boundary rounded by ffprobe."""
+    video=next((s for s in streams if s.get('codec_type')=='video'),None)
+    if not video:
+        return False
+    try:
+        exact=Fraction(video['duration_ts'])*Fraction(video['time_base'])
+    except (KeyError,ValueError,ZeroDivisionError,TypeError):
+        return False
+    actual=float(exact)
+    return isclose(end,actual,rel_tol=0,abs_tol=1e-9) and 0<actual-container_duration<=0.0000005
+
 
 
 def prepare_segment(path, target, width, height, cut=None, narration=None, picture_filter=None, threads=None, normalize_clip=True):
@@ -19,7 +40,8 @@ def prepare_segment(path, target, width, height, cut=None, narration=None, pictu
     start = 0
     if cut is not None:
         start, end = cut
-        if not 0 <= start < end <= duration:
+        if (not 0 <= start < end
+                or end > duration and not rounded_last_frame(info['streams'],duration,end)):
             raise ValueError('剪辑时间超出镜头范围。')
         duration = end - start
     has_audio=any(s['codec_type']=='audio' for s in info['streams'])

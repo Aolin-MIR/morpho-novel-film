@@ -96,7 +96,7 @@ def assign(art):
             record.update({field: selected[field]
                            for field in ('directions', 'classification_status', 'classification_basis')})
             for field in ('scope', 'evidence', 'production', 'mechanism_scope', 'unverified_claims',
-                          'sources', 'edit_timeline'):
+                          'sources', 'edit_timeline', 'execution_tool'):
                 if field in selected:
                     record[field] = selected[field]
         if key in capture:

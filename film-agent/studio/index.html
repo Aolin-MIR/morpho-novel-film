@@ -26,6 +26,7 @@
       <h1 id="book-title"></h1>
       <p id="book-intent"></p>
       <nav id="book-screenings" class="book-screenings" aria-label="观看本书影片" hidden></nav>
+      <ul class="production-progress" id="production-progress" aria-label="影片制作进度" hidden></ul>
       <dl class="counters" id="counters"></dl>
     </div>
     <figure class="hero-art" id="hero-art" hidden>
@@ -35,6 +36,7 @@
   </section>
   <nav class="sections" aria-label="制作内容">
     <button data-view="shots" aria-pressed="true">镜头记录</button>
+    <button data-view="checklist" aria-pressed="false">制作清单</button>
     <button data-view="scripts" aria-pressed="false">台本</button>
     <button data-view="notes" aria-pressed="false">导演记录</button>
     <button data-view="methods" aria-pressed="false">美学方法库</button>
@@ -49,6 +51,10 @@
       <div id="shot-list" class="shot-list"></div>
       <aside class="shot-detail" id="shot-detail" aria-live="polite"></aside>
     </div>
+  </section>
+  <section id="checklist" hidden>
+    <div class="section-head"><h2>制作清单</h2></div>
+    <div id="book-checklist" class="journal"></div>
   </section>
   <section id="scripts" hidden>
     <div class="section-head"><h2>台本</h2></div>

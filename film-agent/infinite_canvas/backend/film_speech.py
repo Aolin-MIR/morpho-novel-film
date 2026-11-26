@@ -1,5 +1,6 @@
 """Shared timing rules for speech in film plans, direction and audition."""
 
+import re
 import unicodedata
 
 
@@ -38,3 +39,60 @@ def mandarin_word_match(expected, transcript):
     if script.translate(pronouns) == heard.translate(pronouns):
         return 'pronoun_homophone'
     return 'mismatch'
+
+
+
+def comparable_numeric_words(text):
+    """Compare integers in transcripts without changing substantive words."""
+    digits='零一二三四五六七八九'
+    units=('','十','百','千')
+
+    def spoken(match):
+        value=match[0]
+        if len(value)==1 or value.startswith('0'):
+            return ''.join(digits[int(digit)] for digit in value)
+        parts=[]
+        gap=False
+        for index, digit in enumerate(value):
+            place=len(value)-index-1
+            if digit=='0':
+                gap=bool(parts)
+                continue
+            if gap:
+                parts.append('零')
+                gap=False
+            if not (digit=='1' and place==1 and not parts):
+                parts.append(digits[int(digit)])
+            parts.append(units[place])
+        return ''.join(parts)
+
+    text=unicodedata.normalize('NFKC',text)
+    return normalized_words(re.sub(r'(?<![0-9.])[0-9]{1,4}(?![0-9.])',spoken,text))
+
+
+def approved_term_evidence(expected, transcript, terms, pronounce):
+    reference=comparable_numeric_words(expected)
+    heard=comparable_numeric_words(transcript)
+    if len(reference)!=len(heard) or not reference:
+        return []
+    pronouns=str.maketrans({'她':'他','它':'他'})
+    inspected=list(heard.translate(pronouns))
+    evidence=[]
+    protected=set()
+    for term in sorted(set(terms),key=lambda word:(-len(word),word)):
+        if not re.fullmatch('[\u3400-\u9fff]{2,12}',term):
+            continue
+        for match in re.finditer(re.escape(term),reference):
+            first,end=match.span()
+            candidate=heard[first:end]
+            indices=set(range(first,end))
+            if term==candidate or indices & protected:
+                continue
+            tones=pronounce(term)
+            if (len(tones)!=len(term) or not all(re.fullmatch('[a-zv]+[1-5]',tone) for tone in tones)
+                    or pronounce(candidate)!=tones):
+                continue
+            inspected[first:end]=list(term.translate(pronouns))
+            protected.update(indices)
+            evidence.append({'term':term,'heard':candidate,'tone_syllables':tones,'start':first,'end':end})
+    return evidence if ''.join(inspected)==reference.translate(pronouns) else []

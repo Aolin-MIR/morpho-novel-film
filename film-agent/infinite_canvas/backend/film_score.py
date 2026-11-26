@@ -17,6 +17,27 @@ TRACKS = {
     'dream': ('Music Box Theme', 'USUAN1100417', '音乐盒、梦境和不安'),
     'still': ('Reawakening', 'USUAN1400017', '钢琴与大提琴、亲密和安静'),
 }
+FOLEY = {
+    'sea':'开阔水面的浪涌、泡沫和岸边水声',
+    'room-air':'无机械音的空房空气',
+    'outdoor-wind':'户外持续风和细小草叶声',
+    'insect-buzz':'近处单只飞虫振翅，带距离和振幅变化的嗡声',
+    'paper':'近处干纸与纸页拂动',
+    'wood-contact':'手指、硬物与木质表面的一次闷响',
+    'metal-contact':'金属实物的一次短接触或轻碰',
+    'wet-step':'湿地一次清楚的踩踏',
+    'fabric-contact':'手触碰、捏拢或压软布和布包的一次近景衣料轻响',
+    'dry-fabric-drag':'衣料或软布贴着干土地面持续擦过，含起停与细颗粒摩擦',
+    'low-engine':'连续大机械的低频引擎轰鸣，不含音乐、撞击或对白',
+}
+
+AMBIENT_FOLEY = frozenset({'sea', 'room-air', 'outdoor-wind', 'insect-buzz'})
+
+
+def foley_duration_limit(asset):
+    return 60 if isinstance(asset, str) and asset in AMBIENT_FOLEY else 8
+
+
 LICENSE = 'https://creativecommons.org/licenses/by/4.0/'
 
 

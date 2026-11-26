@@ -166,6 +166,11 @@ def editorial_candidates(purpose, evidence):
             for method, needed in EDITORIAL_CHOICES[purpose] if needed <= available]
 
 
+def rounded_dialogue_end(inside, outside, start, end, source_duration):
+    return (inside==start==0 and type(end) in (int,float) and end==source_duration
+            and end>outside and end==round(outside,3) and end-outside<=.000500001)
+
+
 def protect_native_dialogue(cut, media_sha256, lines, *, source_duration=None):
     """Keep the verified spoken unit and its original visible performance together."""
     inside, outside = cut
@@ -175,12 +180,16 @@ def protect_native_dialogue(cut, media_sha256, lines, *, source_duration=None):
         words_ok = line.get('exact') is True
         if not words_ok and line.get('expected') and line.get('transcript'):
             words_ok = mandarin_word_match(line['expected'], line['transcript']) == 'pronoun_homophone'
+        if line.get('word_match')=='approved_term_homophone' and line.get('approved_term_evidence'):
+            words_ok=True
         if line.get('sha256') != media_sha256 or not words_ok:
             raise ValueError('对白依据与该底片不一致或尚未通过转写。')
         start, end = line.get('start_seconds'), line.get('end_seconds')
         if 'end_seconds' in line and end is None:
             # Older ASR receipts use null to mean through the end of the actual decoded source.
             end = source_duration
+        if rounded_dialogue_end(inside,outside,start,end,source_duration):
+            end=outside
         if (type(start) not in (int, float) or type(end) not in (int, float)
                 or not inside <= start < end <= outside):
             raise ValueError('此剪切会截断已确认的原生对白。')

@@ -4,7 +4,7 @@ from math import isfinite
 import re
 
 from continuity_prompt_policy import COMPOSITION_SCOPES, POSITIVE_STAGING, VERSION
-from film_continuity import plate_notes
+from film_continuity import plate_notes, preflight
 from film_speech import H3_SPEECH
 
 REFERENCE_ROLES = {
@@ -25,6 +25,30 @@ def with_current_prompt_policy(shot):
         return shot
     result = deepcopy(shot)
     result['continuity'].setdefault('prompt_policy', VERSION)
+    return result
+
+
+def prepare_reference_capture(shot, duration):
+    """Stage the brief in existing H3 fields; the signed render contract is self-contained."""
+    focus = shot.get('continuity', {}).get('take_focus')
+    if focus is None:
+        return shot
+    preflight(shot, duration)
+    result = deepcopy(shot)
+    plan = result['continuity']
+    if focus['kind'] == 'physical':
+        movement = plan.pop('performance')
+        start, end = movement['window']
+        result['action'] = (
+            f'{movement["subject"]}, between {start:g} and {end:g} seconds. '
+            f'{movement["support"].rstrip(".")}. {movement["action"].rstrip(".")}.')
+        result['outcome'] = movement['result']
+        # The pressure and payoff remain in the editorial spec. A contact insert shoots the motion only once.
+        plan['beat'].pop('impact', None)
+    start, end = focus['window']
+    result['camera'] = (f'{result["camera"].rstrip(".")}. Keep this evidence clear from '
+                        f'{start:g} to {end:g} seconds: {focus["visible"].rstrip(".")}.')
+    del plan['take_focus']
     return result
 
 

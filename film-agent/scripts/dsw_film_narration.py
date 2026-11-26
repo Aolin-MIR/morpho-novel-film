@@ -19,12 +19,19 @@ WORKSPACE = Path('/mnt/AIRSSD/user_workspace/liaolin2')
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('timeline', type=Path)
+    parser.add_argument('--output',type=Path)
     args = parser.parse_args()
     source = args.timeline.resolve(strict=True)
     project = source.parent.parent
-    if project.parent != WORKSPACE / 'morpho-personal/projects':
-        raise ValueError('Narration must belong to a film project in the personal workspace.')
-    output = project / 'renders' / 'narration'
+    if args.output is None:
+        if project.parent != WORKSPACE / 'morpho-personal/projects':
+            raise ValueError('Narration must belong to a film project in the personal workspace.')
+        output = project / 'renders' / 'narration'
+    else:
+        output = args.output.resolve()
+        artifacts = WORKSPACE/'morpho-personal/film-agent/artifacts'
+        if not source.is_relative_to(artifacts) or not output.is_relative_to(source.parent):
+            raise ValueError('Narration must stay inside the active film project.')
     output.mkdir(parents=True, exist_ok=True)
     config = json.loads(source.read_text(encoding='utf-8'))
     cues = config['cues']

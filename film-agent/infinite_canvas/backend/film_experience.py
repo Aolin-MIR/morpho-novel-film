@@ -1,5 +1,6 @@
 """Reusable film production guidance and versioned evidence inventory."""
 from contextlib import contextmanager
+from film_continuity_skill import directions, library
 from contextvars import ContextVar
 from hashlib import sha256
 import json
@@ -67,8 +68,23 @@ def document(stage):
                    or not set(r['stages']) <= STAGES for r in rules)
             or set().union(*(set(r['stages']) for r in rules)) != STAGES):
         raise ValueError('制作经验版本的规则不完整。')
-    return {'version':data['version'], 'sha256':sha256(raw).hexdigest(), 'stage':stage,
-            'rules':[{'id':r['id'], 'guidance':r['guidance']} for r in rules if stage in r['stages']]}
+    current = {'version':data['version'], 'sha256':sha256(raw).hexdigest(), 'stage':stage,
+               'rules':[{'id':r['id'], 'guidance':r['guidance']} for r in rules if stage in r['stages']]}
+    if stage in {'planning','capture','review'}:
+        catalog=library()
+        current['continuity_skill']={'version':catalog['version'],'sha256':catalog['sha256'],
+                                     'direction':directions(),
+                                     'topics':[r['title'] for r in catalog['rules']]}
+    return current
+
+
+def case_guidance(cases):
+    data = json.loads(RULES.read_bytes())
+    matches = {item['job_id']:item['failure_modes'] for item in cases if 'failure_modes' in item}
+    selected = {rule_id for modes in matches.values() for mode in modes for rule_id in data['case_rules'][mode]}
+    rules = [{'id':rule['id'], 'guidance':rule['guidance']} for rule in data['rules'] if rule['id'] in selected]
+    examples = {key:data['case_examples'][key] for key in matches if key in data['case_examples']}
+    return rules,examples
 
 
 def inventory():
@@ -92,10 +108,10 @@ def methods(needs, conditions):
         for word in words:
             args.append(f'{flag}={word}')
     result = json.loads(subprocess.check_output(args,text=True,timeout=20))
-    result['candidates'] = [{key:row[key] for key in (
-        'id','title','scope','production','required_conditions','unmet_conditions','verified_result',
-        'mechanism_scope','unverified_claims')}
-        for row in result['candidates'][:4]]
+    fields=('id','title','scope','production','required_conditions','unmet_conditions','verified_result',
+            'mechanism_scope','unverified_claims','execution_tool')
+    result['candidates'] = [{key:row[key] for key in fields if key in row}
+                            for row in result['candidates'][:4]]
     result['excluded_due_to_conflict'] = [row['id'] for row in result['excluded_due_to_conflict']]
     return result
 

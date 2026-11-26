@@ -11,3 +11,8 @@ main{max-width:1368px;padding:0 24px 72px;margin:auto}.projects,.sections{displa
 .screening-nav{color:var(--gold);text-decoration:none}.screening-nav:hover{text-decoration:underline}
 
 .book-screenings{display:flex;flex-wrap:wrap;gap:6px 17px;margin:12px 0}.book-screenings a{color:var(--gold);text-underline-offset:4px;font-size:15px}
+
+
+.production-progress { list-style: none; padding: 0; margin: 1rem 0 0; }
+.production-progress li { display: flex; align-items: baseline; gap: .8rem; margin-bottom: .35rem; }
+.production-progress span { font-size: .87rem; }

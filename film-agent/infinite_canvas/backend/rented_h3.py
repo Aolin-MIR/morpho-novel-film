@@ -15,6 +15,18 @@ MODEL = 'ComfyUI MiniMax H3'
 logger = logging.getLogger(__name__)
 
 
+class H3ServiceUnavailable(RuntimeError):
+    pass
+
+
+def require_response(response, operation):
+    if response.status_code == 200:
+        return
+    if response.status_code in {408, 429, 500, 502, 503, 504}:
+        raise H3ServiceUnavailable(f'{operation}暂不可用（{response.status_code}）。')
+    raise RuntimeError(f'{operation}失败（{response.status_code}）。')
+
+
 def endpoint():
     port = os.environ.get('MORPHO_H3_SSH_PORT')
     if port is None:
@@ -70,6 +82,10 @@ def upload_input(client, base, raw, extension, content_type):
         raise RejectedRequest('镜头参考素材未能上传，镜头尚未提交。') from exc
 
 
+def native_frames(duration):
+    return 5 + 17 * round((duration * 24 - 5) / 17)
+
+
 def submit(base, prompt, duration, ratio, refs, *, motion_reference=None, voice_references=(), preview=False,
            size=None, seed=None, identifier=None):
     from video_providers import RejectedRequest
@@ -80,7 +96,7 @@ def submit(base, prompt, duration, ratio, refs, *, motion_reference=None, voice_
     if min(width, height) < 256 or max(width, height) > 1536 or width % 32 or height % 32:
         raise ValueError('H3 分辨率必须在 256 至 1536 间，并且是 32 的倍数。')
     values = {'text': prompt, 'width': width, 'height': height,
-              'frames': 5 + 17 * round((duration * 24 - 5) / 17)}
+              'frames': native_frames(duration)}
     for name, value in values.items():
         node, field = spec['fields'][name]
         graph[node]['inputs'][field] = value
@@ -127,8 +143,7 @@ def submit(base, prompt, duration, ratio, refs, *, motion_reference=None, voice_
 
 def history(client, base, identifier):
     response = client.get(f'{base}/history/{identifier}', timeout=(5, 15), allow_redirects=False)
-    if response.status_code != 200:
-        raise RuntimeError('暂时无法查询云端镜头。')
+    require_response(response, '查询原镜头')
     return response.json().get(identifier)
 
 
@@ -137,8 +152,7 @@ def poll(base, identifier):
         result = history(client, base, identifier)
         if result is None:
             queue = client.get(base + '/queue', timeout=(5, 15), allow_redirects=False)
-            if queue.status_code != 200:
-                raise RuntimeError('暂时无法查询云端队列。')
+            require_response(queue, '查询 H3 队列')
             state = queue.json()
             if any(len(row) > 1 and row[1] == identifier for row in state.get('queue_running', [])):
                 return 'running'
@@ -170,8 +184,7 @@ def download(base, identifier, path):
             params = {key: file[key] for key in ('filename', 'subfolder', 'type')}
             with client.get(base + '/view', params=params, stream=True, timeout=(5, 120),
                             allow_redirects=False) as response:
-                if response.status_code != 200:
-                    raise RuntimeError('无法取回云端镜头。')
+                require_response(response, '下载原镜头')
                 with partial.open('wb') as output:
                     size = 0
                     for chunk in response.iter_content(1024 * 1024):

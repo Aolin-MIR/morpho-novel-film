@@ -35,6 +35,11 @@ def caption_text(t):
     return f'{ms // 3600000:02}:{ms // 60000 % 60:02}:{ms // 1000 % 60:02}.{ms % 1000:03}'
 
 
+def vtt_text(cues):
+    return 'WEBVTT\n\n'+''.join(
+        f'{caption_text(c["start"])} --> {caption_text(c["end"])}\n{c["line"]}\n\n' for c in cues)
+
+
 def confirm_edition(directory, plan):
     if not SLUG.fullmatch(plan['slug']) or plan['slug'] != directory.name:
         raise ValueError('成片地址必须与专用目录对应。')
@@ -74,24 +79,26 @@ def generate_captions(scenes, generate):
                 raise ValueError('已审导演字幕含有缺字、控制符或长度不合适。')
             lines[index] = line.strip()
         else:
-            pending.append(dict(index=index, title=scene['title'], aim=scene['aim'], craft=scene['craft']))
+            pending.append(dict(index=index, title=scene['title'], aim=scene['aim'], craft=scene['craft'],
+                                **({'prefix':scene['caption_prefix']} if 'caption_prefix' in scene else {})))
     instruction = (
         '为影片下方写随场切换的导演字幕。以下是已经剪进这一版画面的核对记录。'
         '每项用一句简明的中文说明这段为何这样拍，优先指出观众能看见或听见的东西。'
         '保留原义，不发明设备、模型、人物动作、配色来源、画面和数字。只有输入明确写到才提。'
+        '如果给了 prefix，原样放在该句开头，再用短句说清动作触发和观众看到的变化。'
         '按输入索引和次序完整返回 {"captions":[{"index":0,"line":"一句中文"}]}。每句至多68个字。\n')
     for start in range(0, len(pending), 8):
         batch = pending[start:start+8]
         for attempt in range(2):
             prompt = instruction + json.dumps(batch, ensure_ascii=False)
             if attempt:
-                prompt += '\n上次这些条目有损坏字元或长度不当。请重新写成完整可读的短句。'
+                prompt += '\n请逐项检查上次条目的可读性、长度和指定前缀，按要求重新写。'
             answer = generate(prompt, 3200)['captions']
             if [item['index'] for item in answer] != [row['index'] for row in batch]:
                 raise ValueError('模型未按时间线返回完整导演字幕。')
             retry = []
             for row, item in zip(batch, answer, strict=True):
-                if readable_caption(item['line']):
+                if readable_caption(item['line']) and item['line'].strip().startswith(row.get('prefix','')):
                     lines[row['index']] = item['line'].strip()
                 else:
                     retry.append(row)
@@ -109,12 +116,11 @@ def publish(directory, plan, generate):
     lines = generate_captions(plan['scenes'], generate)
     cues = [{**scene, 'line':line} for scene,line in zip(plan['scenes'],lines,strict=True)]
     result = {key:plan[key] for key in ('slug','title','book','edition','summary','sha256')}
-    for field in ('music_credits', 'sound_revision'):
+    for field in ('music_credits', 'sound_credits', 'sound_revision'):
         if field in plan:
             result[field] = plan[field]
     result.update(duration=duration,cues=cues)
-    vtt = 'WEBVTT\n\n' + ''.join(
-        f'{caption_text(cue["start"])} --> {caption_text(cue["end"])}\n{cue["line"]}\n\n' for cue in cues)
+    vtt = vtt_text(cues)
     if script is not None:
         atomic_text(directory / 'script.json', json.dumps(script,ensure_ascii=False,indent=2)+'\n')
     atomic_text(directory / 'director.vtt',vtt)
@@ -200,8 +206,7 @@ def promote(edition_path, work, cut_type, expected_sha256):
             if (any(scene[key] != cue[key] for key in ('start','end','title','aim','craft'))
                     or not readable_caption(cue['line'])):
                 raise ValueError('已核准的场次与字幕不一致。')
-        vtt = 'WEBVTT\n\n' + ''.join(
-            f'{caption_text(c["start"])} --> {caption_text(c["end"])}\n{c["line"]}\n\n' for c in record['cues'])
+        vtt = vtt_text(record['cues'])
         if vtt != (directory/'director.vtt').read_text(encoding='utf-8'):
             raise ValueError('可下载的字幕和播放页不同步。')
         item = dict(work=work, cut_type=cut_type, slug=directory.name, sha256=expected_sha256)

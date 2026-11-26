@@ -19,7 +19,7 @@ import requests
 
 from model_providers import CATALOG
 import video_providers as providers
-from video_prompts import AESTHETIC_DIRECTION, MATERIAL_CONTINUITY
+from video_prompts import AESTHETIC_DIRECTION
 from continuity_prompt_policy import LOCAL_RENDER_CONTINUITY
 from shot_visual_style import NIGHT_JADE_GUIDE, generation_direction
 import video_workflow as workflow
@@ -39,6 +39,7 @@ MAX_TAKES = 2
 JUDGE_TIMEOUT = 90
 MAX_POLL_ERRORS = 3
 MAX_MODEL_REVIEW_SHOTS = 3
+OUTGOING_FRAME_LEAD_SECONDS = .12
 PENDING_TAKE_STATES = {'submitting', 'submission_unknown', 'queued', 'running'}
 BOUNDARY_DEPENDENCIES = {'action-match', 'foreground-handoff', 'registered-restyle', 'graphic-match', 'occlusion'}
 
@@ -179,10 +180,8 @@ def take_prompt(shot, assets):
         else:
             lines.append('本镜造型：' + generation_direction(treatment['id']))
         prompt = '\n'.join(lines)
-    local_materials = (LOCAL_RENDER_CONTINUITY if (shot.get('screenplay') or {}).get('anchor')
-                       else MATERIAL_CONTINUITY)
-    if local_materials not in prompt:
-        prompt += '\n' + local_materials
+    if LOCAL_RENDER_CONTINUITY not in prompt:
+        prompt += '\n' + LOCAL_RENDER_CONTINUITY
     prompt += '\n信件、碑刻、卷轴若需要清晰汉字，给后期留空并维持纸面或石面的透视。'
     prompt += '画面上不要生成可读字、伪字、印刷标题、水印和字幕。'
     if not shot.get('dialogue', '').strip():
@@ -509,7 +508,7 @@ def render_take(job, shot, path, refs, prompt, key, rental):
 
 def outgoing_frame(path, end):
     target = path.with_suffix('.out.jpg')
-    subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-ss', str(max(0, end - .12)),
+    subprocess.run(['ffmpeg', '-v', 'error', '-nostdin', '-y', '-ss', str(max(0, end - OUTGOING_FRAME_LEAD_SECONDS)),
                     '-i', str(path), '-frames:v', '1',
                     '-vf', 'scale=480:480:force_original_aspect_ratio=decrease', str(target)],
                    capture_output=True, check=True, timeout=30)
@@ -603,11 +602,12 @@ def produce(job, keys):
     job.update(status='running', stage='正在生成人物与场景参考图')
     workflow.put(job)
     assets = {asset['id']: asset for asset in package['bible']['assets']}
-    style = package['bible']['visual_style']
-    if package['options'].get('style_guide'):
-        style += '\n' + package['options']['style_guide']
-    if package['bible'].get('visual_medium'):
-        style += '\n造型媒介：' + package['bible']['visual_medium'] + '\n全片配色：' + package['bible']['color_script']
+    # The color script and style guide describe when events happen across the film.
+    style = package['bible'].get('visual_medium')
+    if not style:
+        style = package['bible'].get('visual_style', '')
+        if package['options'].get('style_guide'):
+            style += '\n' + package['options']['style_guide']
     art_files = {asset_id: art(assets[asset_id], style, work, keys['video'], library)
                  for asset_id in dict.fromkeys(ref for shot in shots for ref in shot['reference_ids'])}
     references = {asset_id: image_data(path) for asset_id, path in art_files.items()}
@@ -615,8 +615,6 @@ def produce(job, keys):
                                for asset_id, path in art_files.items()]
     workflow.put(job)
     for asset_id, image in references.items():
-        if asset_id in job.setdefault('accepted_art', []):
-            continue
         asset = assets[asset_id]
         stored = library / art_files[asset_id].name
         if stored.is_file():
@@ -651,8 +649,9 @@ def produce(job, keys):
             if candidate != art_files[asset_id]:
                 candidate.replace(art_files[asset_id])
                 references[asset_id] = image
-        job['accepted_art'].append(asset_id)
-        workflow.put(job)
+        if asset_id not in job.setdefault('accepted_art', []):
+            job['accepted_art'].append(asset_id)
+            workflow.put(job)
     selections = job.setdefault('selections', {})
     work_shots = list(enumerate(shots, 1))
     if job['phase'] == 'pilot':

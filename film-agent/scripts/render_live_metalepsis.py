@@ -59,6 +59,8 @@ def validate(spec, duration):
                 or any(len(p)!=2 or not all(0<=axis<=1 for axis in p) for p in points)):
             raise ValueError('所有手部遮挡关键帧需使用等量的归一化顶点。')
         last=frame['at']
+    if frames[0]['at'] > begin or frames[-1]['at'] < release:
+        raise ValueError('手部追踪须覆盖亮字幕至收手，不能延用区间外的静止坐标。')
     touch=positions(frames,grab)[0]
     first=positions(frames,begin)[0]
     end=positions(frames,release)[0]
@@ -72,6 +74,22 @@ def ease(t):
     return t*t*(3-2*t)
 
 
+def extraction_progress(spec, t, touch_y, tip_y, height, font_size):
+    """Fraction of one printed glyph already lifted clear of its line."""
+    grab, release = spec['grab'], spec['release']
+    if t <= grab:
+        return 0.0
+    if t >= release:
+        return 1.0
+    # Once the typeset line closes, a small wobble cannot reinsert the word.
+    earlier_tips = (frame['tip'][1] for frame in spec['tracking'] if grab <= frame['at'] <= t)
+    highest = min(touch_y, tip_y, *earlier_tips)
+    release_y = positions(spec['tracking'], release)[0][1]
+    travel = (touch_y - highest) * height
+    glyph_clearance = min(font_size, (touch_y - release_y) * height)
+    return ease(travel / glyph_clearance)
+
+
 def assemble_frame(source,t,spec,letter,word,loc,font):
     show,grab,release=(spec[k] for k in ('show','grab','release'))
     if t<show:
@@ -82,7 +100,8 @@ def assemble_frame(source,t,spec,letter,word,loc,font):
     step=round(font.size*1.18)
     anchor=letter.index(word)
     x0,y0=x0*w,y0*h+font.size*.26
-    gap=ease((t-grab-.24)/.50)
+    clearance = extraction_progress(spec, t, loc[1], tip[1], h, font.size)
+    gap = ease((clearance - .15) / .85)
     boundary=round(h*spec['boundary'])
     frame=source.copy()
     draw=ImageDraw.Draw(frame)
@@ -100,8 +119,15 @@ def assemble_frame(source,t,spec,letter,word,loc,font):
         tx,ty=tip[0]*w,tip[1]*h+font.size*.26
         size=round(font.size*(1-.82*ease((t-release+.30)/.30)))
         grip_font=font.font_variant(size=size) if size<font.size else font
-        draw.text((tx+2,ty+3),word,font=grip_font,fill=(30,16,17),anchor='mm')
-        draw.text((tx,ty),word,font=grip_font,fill=(193,99,77),anchor='mm')
+        # The printed face stays continuous at contact. Its warm reverse appears
+        # as the performer lifts it out of the pale line.
+        ink = tuple(round(a + (b - a) * clearance)
+                    for a, b in zip((232, 221, 198), (193, 99, 77)))
+        shadow = round(3 * clearance)
+        if shadow:
+            draw.text((tx + shadow, ty + shadow), word, font=grip_font,
+                      fill=(30, 16, 17), anchor='mm')
+        draw.text((tx, ty), word, font=grip_font, fill=ink, anchor='mm')
     if t<=release:
         mask=Image.new('L',SIZE)
         ImageDraw.Draw(mask).polygon([(round(x*w),round(y*h)) for x,y in polygon],fill=255)
@@ -155,6 +181,7 @@ def render(src,spec,font_path,out):
     result={'source_sha256':digest,'output_sha256':sha256(out.read_bytes()).hexdigest(),
             'frames':count,'caption_before':line,'caption_after':line.replace(word,''),
             'contact_seconds':spec['grab'],'from_confirmed_tracking':True,
+            'reflow_driver':'tracked-glyph-clearance',
             'performance':spec['performance']}
     out.with_suffix('.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 

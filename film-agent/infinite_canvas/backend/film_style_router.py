@@ -30,6 +30,16 @@ LONG_TAKES = frozenset({'continuous-parallax', 'subjective-return', 'continuous-
 
 
 FILM_STYLES = {
+    'general': {
+        'look': '沿用项目选定的影像媒介、材质及配色。',
+        'scenes': {
+            'ritual': ('social-blocking', '用站位、视线与行动交代身份和关系。'),
+            'pursuit': ('action-geography', '保住角色、目标、地形与真实动作速度。'),
+            'revelation': ('perceptual-reveal', '控制观众从哪里、何时看到新证据。'),
+            'decision': ('embodied-choice', '把人物决定表现为能读出的行动或反应。'),
+            'aftermath': ('visible-consequence', '用动作、场所与声场表现选择的后果。'),
+        },
+    },
     'dystopian-satire': {
         'look': '心理写实绘画。用干燥笔触、清晰明暗和克制表演表现讽刺。配色服从当前作品的参考原画。',
         'scenes': {

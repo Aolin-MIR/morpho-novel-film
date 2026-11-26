@@ -354,12 +354,70 @@ def shot_title(row, metadata, inputs):
     return Path(inputs['prompt']).stem.replace('-', ' ')
 
 
+def production_runs():
+    stages={'feature':'全书宣传片','trailer':'预告片','story':'单故事','scene':'场景'}
+    with closing(sqlite3.connect(f'file:{ROOT}/queue.sqlite3?mode=ro',uri=True,timeout=5)) as db:
+        rows=db.execute("""SELECT id,project,state,inputs,result FROM jobs
+            WHERE kind='film-project' AND state<>'withdrawn' ORDER BY rowid DESC""").fetchall()
+    books={}
+    for identifier,project,status,raw_inputs,raw_result in rows:
+        spec=json.loads(raw_inputs)
+        ledger=ROOT/'artifacts'/project/identifier/'project-state.json'
+        saved=document(ledger) if ledger.is_file() else {}
+        summary=json.loads(raw_result or '{}')
+        stage=saved.get('stage') or summary.get('stage') or '等待开始'
+        row={'edition':stages[spec['format']],'state':status,'stage':stage}
+        checklist=ledger.with_name('production-checklist.json')
+        if checklist.is_file():
+            current=document(checklist)
+            if current.get('edition')==identifier and current.get('project')==project:
+                phases=[{key:item[key] for key in ('title','state')} for item in current['stages']]
+                marker=STATE/'received'/f'{identifier}.json'
+                if (status=='completed' and summary.get('artifact_sha256') and marker.is_file()
+                        and document(marker).get('sha256')==summary['artifact_sha256']):
+                    for item, phase in zip(current['stages'], phases):
+                        if item['id']=='readback':
+                            phase['state']='成片与工程已回传'
+                row['checklist']={'stages':phases,'scenes_url':f'/api/production-checklist/{identifier}'}
+        child=saved.get('plan')
+        if status in {'queued','running'} and '改编' in stage and child and ID.fullmatch(child):
+            progress=ledger.parent.parent/child/'progress.json'
+            if progress.is_file():
+                data=document(progress)
+                row.update(stage=data['message'], completed=data['completed'],total=data['total'])
+        books.setdefault(project,[]).append(row)
+    return books
+
+
+def production_checklist(identifier):
+    if not ID.fullmatch(identifier):
+        return None
+    with closing(sqlite3.connect(f'file:{ROOT}/queue.sqlite3?mode=ro',uri=True,timeout=5)) as db:
+        row=db.execute("SELECT project FROM jobs WHERE id=? AND kind='film-project' AND state<>'withdrawn'",
+                       (identifier,)).fetchone()
+    if row is None or row[0] not in {book[0] for book in BOOKS}:
+        return None
+    path=ROOT/'artifacts'/row[0]/identifier/'production-checklist.json'
+    if not path.is_file():
+        return None
+    current=document(path)
+    if current.get('edition')!=identifier or current.get('project')!=row[0]:
+        return None
+    selected=current.get('decisions',{}).get('priority',{}).get('items',{})
+    return [{'title':scene['title'],'purpose':scene['purpose'],
+             'units':[{key:shot[key] for key in ('title','status','observation') if shot.get(key)}
+                      | {'priority':selected.get(shot['id'],{}).get('why')}
+                      for shot in scene['units']]}
+            for scene in current['scenes']]
+
+
 def site_state():
     labels_by_id = labels()
     rows = production_rows()
     journal = document(STATE / 'journal.json')
     editions = screening_list()
     reviews = reviewing_list()
+    productions=production_runs()
     work = []
     for slug, name, intent in BOOKS:
         jobs = []
@@ -373,7 +431,7 @@ def site_state():
                          'section': tags.get('section', ''), 'duration': inputs.get('duration'),
                          'updated_at': row['updated_at']})
         records = journal.get(slug, [])
-        work.append({'slug': slug, 'title': name, 'intent': intent, 'jobs': jobs, 'records': records,
+        work.append({'slug': slug, 'title': name, 'intent': intent, 'jobs': jobs, 'records': records, 'productions':productions.get(slug,[]),
                      'screenings': [{'slug': e['slug'], 'title': e['title'], 'edition': e['edition']} for e in editions if e['book'] == name],
                      'scripts': [{'title': e['title'], 'edition': e['edition'], 'url': f'/{collection}/{e["slug"]}#film-script'}
                                  for collection, entries in (('review-films', reviews), ('screenings', editions))
@@ -547,6 +605,12 @@ class Studio(BaseHTTPRequestHandler):
                     self.file(STATE / 'screenings' / slug / parts[1])
                 else:
                     self.send_error(404)
+            elif route.startswith('/api/production-checklist/'):
+                scenes=production_checklist(route.removeprefix('/api/production-checklist/'))
+                if scenes is None:
+                    self.send_error(404)
+                else:
+                    self.json(scenes)
             elif route=='/api/state':
                 self.json(site_state())
             elif route in {'/art/stage.jpg', '/art/village.jpg'}:

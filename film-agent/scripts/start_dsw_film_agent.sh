@@ -10,6 +10,27 @@ test "$(realpath -e "$root")" = "$root"
 test -f "$agent"
 test -f "$launcher"
 
+# Workers import these lazily. Check the deployed modules together before accepting work.
+PYTHONPATH="$root/code/scripts:$root/code/infinite_canvas/backend" /usr/bin/python3 - <<'PYCODE'
+import dsw_film_agent
+import film_case_learning
+import film_continuation
+import film_project_delivery
+from inspect import signature
+import film_story_bridge
+import local_story_gateway
+import novel_film
+import render_h3_pilot
+import sceneweave_film
+from verify_dsw_film_dialogue import verify
+
+assert callable(novel_film.generate)
+assert callable(render_h3_pilot.main)
+assert callable(film_story_bridge.adapt)
+assert callable(film_continuation.start)
+assert "expect_no_dialogue" in signature(verify).parameters
+PYCODE
+
 # Those sessions belong to the previous single-worker layout.
 for old in morpho-agent-video morpho-agent-video-alt; do
     if tmux has-session -t "=$old" 2>/dev/null; then
@@ -18,14 +39,15 @@ for old in morpho-agent-video morpho-agent-video-alt; do
     fi
 done
 
-for lane in cpu research text picture; do
+for lane in cpu research text text-repair planning planning-parallel planning-third planning-independent planning-redesign planning-redesign-alt picture project production-control assets mix narration case-learning; do
     session="morpho-agent-$lane"
     if ! tmux has-session -t "=$session" 2>/dev/null; then
         tmux new-session -d -s "$session" -c "$root" /usr/bin/python3 "$agent" work "$lane"
     fi
 done
 
-for gpu in 0 1; do
+# Keep H3 video on GPU 1 and the explicitly assigned GPU 4.
+for gpu in 1 4; do
     port="$(bash "$launcher" "$gpu" --port)"
     session="morpho-h3-gpu$gpu"
     if curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:$port/queue" >/dev/null 2>&1; then

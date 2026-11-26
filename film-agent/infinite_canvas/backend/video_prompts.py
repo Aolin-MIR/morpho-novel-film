@@ -20,16 +20,6 @@ AESTHETIC_DIRECTION = (
     '避免泛油光、皮肤磨皮、无动机的轮廓光、满屏青橙或紫蓝霓虹、镜头光斑与粒子堆砌。'
     '大场面用清晰的尺度关系、光的传播与空间变化形成冲击。'
 )
-MATERIAL_CONTINUITY = (
-    '花纹、织锦、浮雕和印痕只存在于参考图或本镜明确指定的小范围实体表面。'
-    '衣物、人物、背景和镜头上其余区域沿用实体的素面材质和真实微纹理。'
-    '已存在的纹样固定在同一表面，随该实体透视和遮挡运动，禁止额外花饰、漂浮花纹、满屏图案和图案迁移。'
-    '同一场的角色保持发式、衣物轮廓、布料本色及穿戴状态，换照明只改变受光。'
-    '道具保持外形、尺寸、持有者与位置；暂被遮住时继续存在，重新出现仍是同一物件。'
-    '确有换装、交接、损毁或消失时，只有剧情指定的对象可变，并在画面交代动作及其结果。'
-    '画内非实景变化仅允许本镜明确写出的效果。无已登记、可定位来源和落点时，空气中不出现新粒子。'
-)
-
 SHOT_GRADES = {
     'vivid': '只让关键色鲜明，环境压低，保留颜色与材质层次',
     'monochrome': '近黑白，按明度分层，暗部有细节，高光有过渡',
@@ -96,6 +86,10 @@ def options(value, *, default_style='cinema'):
         raise ValueError('场景范围无效。')
     if result['scope'] == 'selected' and not result['scene_ids']:
         raise ValueError('请至少选择一个场景。')
+    if 'expressive_direction' in value:
+        if type(value['expressive_direction']) is not bool:
+            raise ValueError('导演表现力开关须为开或关。')
+        result['expressive_direction'] = value['expressive_direction']
     if 'aesthetic_genre' in value:
         genre = value['aesthetic_genre']
         if not isinstance(genre, str) or genre not in FILM_STYLES:
@@ -126,9 +120,13 @@ def call_json(instruction, context, settings, max_tokens):
 
 def first_frame_prompt(shot, bible):
     anchor = (shot.get('screenplay') or {}).get('anchor')
-    materials = LOCAL_RENDER_CONTINUITY if anchor else MATERIAL_CONTINUITY
-    prompt = (f'{bible["visual_medium"]}。{shot["first_frame"]}。构图：{shot["composition"]}。'
-              f'布光：{shot["lighting"]}。色彩和明度：{shot["color_design"]}。\n{materials}')
+    parts = [bible.get('visual_medium', ''), shot['first_frame']]
+    if shot.get('composition'):
+        parts.append(f'构图：{shot["composition"]}')
+    parts.append(f'布光：{shot["lighting"]}')
+    if shot.get('color_design'):
+        parts.append(f'色彩和明度：{shot["color_design"]}')
+    prompt = '。'.join(part for part in parts if part) + '。\n' + LOCAL_RENDER_CONTINUITY
     if anchor:
         prompt += f'\n当前开场的实物状态为 {anchor["object"]}：{anchor["entry_state"]}。'
     if direction := shot.get('direction'):
@@ -139,7 +137,6 @@ def first_frame_prompt(shot, bible):
 def compile_prompt(shot, settings, bible):
     treatment = shot.get('visual_treatment')
     anchor = (shot.get('screenplay') or {}).get('anchor')
-    look = bible['visual_medium'] if anchor else NIGHT_JADE_GUIDE if treatment else bible['visual_style']
     duration = settings['duration']
     designed = bool(shot.get('composition') and bible.get('visual_medium'))
     motion = (f"{duration}秒单一连续镜头。动作：{shot.get('screen_action', shot['action'])}"
@@ -154,28 +151,21 @@ def compile_prompt(shot, settings, bible):
     if effect := shot.get('spectacle'):
         motion += (f'\n视觉变化：先{effect["setup"]}；随后{effect["reveal"]}；最后{effect["payoff"]}。'
                    f'全程保持稳定：{effect["protected"]}。')
-    visual = f"{look} 画幅{settings['aspect_ratio']}。"
+    visual = f"画幅{settings['aspect_ratio']}。\n开场画面与造型媒介：" + first_frame_prompt(shot, bible)
     if designed:
-        visual += '\n开场画面与造型媒介：' + first_frame_prompt(shot, bible)
         visual += f"\n调色：{SHOT_GRADES[shot['grade']]}。动机：{shot['grade_reason']}"
         if treatment:
             visual += '\n本镜造型：' + treatment['direction']
             if treatment['trigger']:
                 visual += '\n画面变化由这件事触发：' + treatment['trigger']
-        if settings.get('style_guide') and not anchor:
-            visual += '\n' + settings['style_guide']
         visual += ('\n用轮廓和实际光源分层，保留暗部形体与材质细节，强调色集中在指定位置。'
                    '避免磨皮、油亮塑料、无光源的泛光和满屏霓虹。')
-    else:
-        visual += f"{shot['first_frame']} 光线：{shot['lighting']}"
     if shot.get('composition') and not designed:
-        visual += f"\n构图：{shot['composition']}。调色：{SHOT_GRADES[shot['grade']]}。动机：{shot['grade_reason']}"
-        if shot.get('color_design'):
-            visual += f"\n用色与明度分配：{shot['color_design']}。"
+        visual += f"\n调色：{SHOT_GRADES[shot['grade']]}。动机：{shot['grade_reason']}"
     if settings['mode'] == 'image':
+        body = motion + '\n' + LOCAL_RENDER_CONTINUITY
         if designed:
-            motion += '\n' + (LOCAL_RENDER_CONTINUITY if anchor else MATERIAL_CONTINUITY)
-        body = motion + '\n延续参考图的造型媒介、轮廓和材质。' if designed else motion
+            body += '\n延续参考图的造型媒介、轮廓和材质。'
     elif designed:
         body = motion + '\n' + visual
     else:
@@ -212,8 +202,8 @@ def compile_prompt(shot, settings, bible):
 
 def validate_shots(raw, scene, settings, asset_ids):
     shots = raw.get('shots')
-    if not isinstance(shots, list) or not 1 <= len(shots) <= 24:
-        raise ValueError('每场必须返回 1–24 个完整镜头；长场景请先拆分。')
+    if not isinstance(shots, list) or not shots:
+        raise ValueError('每场须有可生成的镜头。')
     script = str(scene['script_text'])
     for index, shot in enumerate(shots, 1):
         if not isinstance(shot, dict):
@@ -255,12 +245,21 @@ def generate(payload, requested_options, progress=lambda *args: None):
         '统一制作视觉设定，原著边界和戏剧装置必须保留。外貌未明确时可提出统一的制作设计，但不能改变人物身份。'
         + SCREENPLAY_CONTINUITY + AESTHETIC_DIRECTION +
         '风格具体到材质、色彩、光线和表演，不堆砌大师或作品名称。中文输出。只返回JSON：'
-        '{"visual_style":"全片视觉规则","continuity_rules":"轴线、服装、道具、时间连续性规则",'
+        '全片视觉规则供导演规划。visual_medium 只写能跨场使用的媒介、光学和造型质感，不能列具体对象、剧情或效果。'
+        '{"visual_style":"全片视觉规则","visual_medium":"不含剧情物件或效果的媒介与质感",'
+        '"continuity_rules":"轴线、服装、道具、时间连续性规则",'
         '"assets":[{"id":"ref_01","name":"人物/场景/道具的中文名称","kind":"character或location或prop",'
         '"design_note":"哪些是原文明示，哪些是待确认的视觉设计",'
         '"image_prompt":"可直接生成定妆/场景/道具参考图的详细画面描述"}]}。'
         'assets 必须覆盖入镜人物、场景和关键道具。不得捏造已生成或已上传的素材URL。', context, settings, 6500)
-    text_field(bible, 'visual_style'); text_field(bible, 'continuity_rules')
+    for key in ('visual_style','continuity_rules'):
+        text_field(bible,key)
+    if not isinstance(bible.get('visual_medium'),str) or not bible['visual_medium'].strip():
+        revised = call_json(
+            '只给整片可复用的媒介、光学和材料质感，保持已确认风格与参考设定。'
+            '不要加入角色名、物件、场景或效果。只返回 {"visual_medium":"一句可拍描述"}。',
+            {'settings':settings,'style_guide':style['guide'],'visual_style':bible['visual_style']},settings,1800)
+        bible['visual_medium'] = text_field(revised,'visual_medium')
     assets = bible.get('assets')
     if not isinstance(assets, list) or not assets:
         raise ValueError('模型没有提供人物和场景参考素材清单。')
@@ -282,6 +281,7 @@ def generate(payload, requested_options, progress=lambda *args: None):
             'source_excerpt必须逐字摘取本场script_text的连续原文片段，作为镜头依据。'
             'first_frame和last_frame分别写静态画面；action与timing只写运动及先后。'
             '保持视觉设定中人物外貌、服装、道具状态和空间轴线。按所选画幅安排构图。'
+            '只写本场可见物件和有明确来源的变化。其他场次的花纹、发光、粒子、天气等不进入首帧和本镜动态。'
             '衔接上一场末镜；倒高潮、伏笔、误导等装置必须通过画面和节奏落实，不能提前揭底。'
             'reference_ids只引用bible.assets中真实ID。每个镜头至少关联一个素材。中文输出JSON：'
             '{"coverage_note":"全场关键动作与对白的覆盖说明", "shots":[{'
@@ -296,7 +296,7 @@ def generate(payload, requested_options, progress=lambda *args: None):
         shots = validate_shots(raw, scene, settings, asset_ids)
         for shot in shots:
             shot['video_prompt'] = compile_prompt(shot, settings, bible)
-            shot['image_prompt'] = bible['visual_style'] + '。' + shot['first_frame'] + '。光线：' + shot['lighting']
+            shot['image_prompt'] = first_frame_prompt(shot, bible)
         result_scenes.append({'scene_id': scene['id'], 'title': scene.get('title') or scene.get('name') or scene['id'],
                               'coverage_note': text_field(raw, 'coverage_note'), 'shots': shots})
         previous = shots[-1]

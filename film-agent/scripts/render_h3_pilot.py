@@ -12,16 +12,31 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'infinite_canvas' /
 import requests
 
 import rented_h3
+import film_continuity_skill
 from film_direction import bind_direction_shots, picture_direction
 from film_reference_checks import check_reference
 from h3_prompt import compile_reference_prompt
 from video_providers import RejectedRequest
 
 
+class H3ResumeRequired(RuntimeError):
+    def __init__(self, identifier, reason):
+        super().__init__(reason)
+        self.identifier = identifier
+
+
+class H3ExecutionFailed(RuntimeError):
+    def __init__(self, identifier, error_type):
+        super().__init__(f'H3 任务执行失败（{error_type}），编号 {identifier}。')
+        self.identifier = identifier
+        self.error_type = error_type
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--reference', type=Path, action='append', required=True)
     parser.add_argument('--motion', type=Path)
+    parser.add_argument('--continuity-plan', type=Path)
     parser.add_argument('--voice-reference', type=Path, action='append', default=[])
     parser.add_argument('--direction-plan', type=Path)
     parser.add_argument('--direction-shot', type=int)
@@ -76,6 +91,19 @@ def main(argv=None):
     if output.exists():
         raise FileExistsError(output)
     preview = not args.final_quality
+    original_prompt = prompt
+    prior = json.loads(state.read_text()) if state.exists() else None
+    if prior is not None:
+        # Resuming a real queued task must reproduce its original H3 submission.
+        plan = prior.get('continuity_skill')
+        if plan is not None:
+            prompt, _ = film_continuity_skill.apply(prompt, plan)
+    elif args.shot_contract:
+        plan = (json.loads(args.continuity_plan.read_text(encoding='utf-8')) if args.continuity_plan
+                else film_continuity_skill.select(shot))
+        prompt, plan = film_continuity_skill.apply(prompt, plan)
+    else:
+        plan = None
     inputs = {
         'prompt': sha256(prompt.encode('utf-8')).hexdigest(),
         'pictures': [sha256(path.read_bytes()).hexdigest() for path in args.reference],
@@ -83,8 +111,8 @@ def main(argv=None):
         'motion': sha256(args.motion.read_bytes()).hexdigest() if args.motion is not None else None,
         'size': list(size), 'duration': args.duration, 'preview': preview,
     }
-    if state.exists():
-        receipt = json.loads(state.read_text())
+    if prior is not None:
+        receipt = prior
         if 'inputs' in receipt and inputs != receipt['inputs']:
             raise ValueError('现有任务的原始输入不同。保留任务编号，使用新镜头版本的输出路径。')
         identifier = receipt['id']
@@ -98,7 +126,10 @@ def main(argv=None):
             time.sleep(12)
         identifier = str(uuid.uuid4())
         with state.open('x') as file:
-            json.dump({'id': identifier, 'preview': preview, 'inputs': inputs, 'submitted_prompt': prompt}, file, ensure_ascii=False)
+            payload = {'id':identifier,'preview':preview,'inputs':inputs,'submitted_prompt':prompt}
+            if plan is not None:
+                payload.update(continuity_skill=plan, base_prompt_sha256=sha256(original_prompt.encode()).hexdigest())
+            json.dump(payload, file, ensure_ascii=False)
         refs = ['data:image/;base64,' + base64.b64encode(image.read_bytes()).decode('ascii')
                 for image in args.reference]
         try:
@@ -108,6 +139,8 @@ def main(argv=None):
         except RejectedRequest:
             state.unlink()
             raise
+        except (requests.RequestException, RuntimeError) as exc:
+            raise H3ResumeRequired(identifier, 'H3 提交结果待核对，保留原任务号。') from exc
     print(identifier, flush=True)
     deadline = time.monotonic() + 2100
     previous = ''
@@ -117,10 +150,10 @@ def main(argv=None):
             status = rented_h3.poll(base, identifier)
             if status == 'completed':
                 rented_h3.download(base, identifier, output)
-        except requests.RequestException:
+        except (requests.RequestException, rented_h3.H3ServiceUnavailable) as exc:
             connection_errors += 1
             if connection_errors == 3:
-                raise
+                raise H3ResumeRequired(identifier, 'H3 查询暂时中断，保留原任务号。') from exc
             time.sleep(6)
             continue
         connection_errors = 0
@@ -130,12 +163,19 @@ def main(argv=None):
         if status == 'completed':
             print(output, flush=True)
             return
+        if status == 'missing':
+            raise H3ResumeRequired(identifier, 'H3 暂未找到原任务号，等待服务状态确认。')
         if status not in {'queued', 'running'}:
             with rented_h3.session() as client:
                 result = rented_h3.history(client, base, identifier)
-            raise RuntimeError((result or {}).get('status', status))
+            details = (result or {}).get('status', {})
+            errors = [message[1].get('exception_type') for message in details.get('messages', [])
+                      if isinstance(message,list) and len(message)==2 and message[0]=='execution_error'
+                      and isinstance(message[1],dict)]
+            code = errors[-1].rsplit('.',1)[-1] if errors and isinstance(errors[-1],str) else 'Unclassified'
+            raise H3ExecutionFailed(identifier,code if code.isidentifier() and len(code)<80 else 'Unclassified')
         time.sleep(5)
-    raise TimeoutError(identifier)
+    raise H3ResumeRequired(identifier, '本轮等待结束，继续查询原 H3 任务。')
 
 
 if __name__ == '__main__':

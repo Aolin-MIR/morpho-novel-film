@@ -5,11 +5,12 @@ umask 077
 parent=/mnt/AIRSSD/user_workspace/liaolin2
 root="$parent/morpho-h3"
 agent="$parent/morpho-personal/film-agent"
-gpu="${1:?Pass GPU 0 or 1}"
+gpu="${1:?Pass GPU 0, 1 or 4}"
 case "$gpu" in
     0) port=28188; data="$root"; temp="$root/tmp" ;;
     1) port=28191; data="$agent/h3/gpu-1"; temp="$data/tmp" ;;
-    *) printf 'Only GPU 0 or 1 is available to this service.\n' >&2; exit 2 ;;
+    4) port=28194; data="$agent/h3/gpu-4"; temp="$data/tmp" ;;
+    *) printf 'Only GPU 0, 1 or 4 is configured for this service.\n' >&2; exit 2 ;;
 esac
 [[ "$(id -un)" == liaolin2 && "$(realpath -e "$root")" == "$root" ]]
 [[ "$(realpath -e "$agent")" == "$agent" ]]
@@ -25,10 +26,16 @@ flock -n 9
 
 cd "$root"
 waiting=0
+reserve=()
+if [[ "$gpu" == 4 ]]; then
+    reserve=(--reserve-vram 12)
+fi
 while :; do
     memory="$(nvidia-smi --id="$gpu" --query-gpu=memory.used --format=csv,noheader,nounits)"
     [[ "$memory" =~ ^[0-9]+$ ]]
-    if ((memory < 256)); then
+    free="$(nvidia-smi --id="$gpu" --query-gpu=memory.free --format=csv,noheader,nounits)"
+    [[ "$free" =~ ^[0-9]+$ ]]
+    if ((memory < 256 || (gpu == 4 && free >= 68000))); then
         break
     fi
     if ((waiting == 0)); then
@@ -44,4 +51,4 @@ printf '%s Starting H3 video on GPU %s and port %s.\n' "$(date -Is)" "$gpu" "$po
 exec "$root/venv-cu130/bin/python" "$root/ComfyUI/main.py" \
     --base-directory "$root" --temp-directory "$temp" \
     --input-directory "$data/input" --output-directory "$data/output" --user-directory "$data/user" \
-    --listen 127.0.0.1 --port "$port" --disable-all-custom-nodes --disable-auto-launch
+    --listen 127.0.0.1 --port "$port" "${reserve[@]}" --disable-all-custom-nodes --disable-auto-launch
