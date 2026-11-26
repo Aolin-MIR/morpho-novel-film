@@ -8,6 +8,7 @@ from pathlib import Path, PurePosixPath
 import re
 from shlex import join
 import subprocess
+import sys
 import time
 
 REMOTE = '/mnt/AIRSSD/user_workspace/liaolin2/morpho-personal/film-agent'
@@ -16,13 +17,15 @@ CONTROL = os.environ.get('MORPHO_FILM_CONTROL_SOCKET',
 SSH = ['ssh', '-n', '-S', CONTROL,
        '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=7', 'work_personal']
 
+ARTIFACT_PATH = re.compile(r'[a-zA-Z0-9/_.-]+')
 
-def checksum(path):
-    digest = sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
+
+_DSW_PERSONAL = Path(REMOTE).parents[1]
+_SHARED_SOURCE = _DSW_PERSONAL if _DSW_PERSONAL.is_dir() else Path(__file__).resolve().parents[3] / 'book-video-agent'
+sys.path.insert(0, str(_SHARED_SOURCE))
+
+from media_harness_shared.artifact_receipts import ArtifactMismatch, receive_artifact
+from media_harness_shared.media_io import file_sha256 as checksum
 
 
 def readback(identifier, destination, timeout):
@@ -56,36 +59,37 @@ def readback(identifier, destination, timeout):
 
 
 def copy_completed(job, destination):
-    identifier = job['id']
-    result = job['result']
-    source = result['artifact']
-    base = REMOTE + '/artifacts/' + job['project'] + '/' + identifier
-    if PurePosixPath(source).parent != PurePosixPath(base) or not re.fullmatch(
-            r'[a-zA-Z0-9/_\-.]+', source):
+    try:
+        identifier, kind, project = job['id'], job['kind'], job['project']
+        result = job['result']
+        source = result['artifact']
+    except (KeyError, TypeError) as error:
+        raise ValueError('归档回执缺少任务或产物信息。') from error
+    if (not isinstance(identifier, str) or not re.fullmatch(r'[a-f0-9]{24}', identifier)
+            or not isinstance(project, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,62}', project)):
+        raise ValueError('归档回执的任务或项目编号无效。')
+    base = REMOTE + '/artifacts/' + project + '/' + identifier
+    if (not isinstance(source, str) or PurePosixPath(source).parent != PurePosixPath(base)
+            or not ARTIFACT_PATH.fullmatch(source)):
         raise ValueError('归档文件未位于本任务的产物目录。')
     expected = result.get('artifact_sha256')
     # Older shot reviews identify the reviewed VIDEO in sha256, not their JSON receipt.
-    if expected is None and job['kind'] not in {'review-shot', 'expert-shot-review'}:
+    if expected is None and kind not in {'review-shot', 'expert-shot-review'}:
         expected = result.get('sha256')
     if expected is None:
-        expected = subprocess.check_output([*SSH, 'sha256sum', '--', source], timeout=30).decode().split()[0]
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        if checksum(destination) != expected:
-            raise FileExistsError(f'本机已有不同版本 {destination}')
-        return expected
-    if not isinstance(expected,str) or not re.fullmatch('[a-f0-9]{64}',expected):
-        raise ValueError('归档文件缺少有效的内容指纹。')
-    partial=destination.with_name(f'.{destination.name}.{expected}.part')
-    offset=partial.stat().st_size if partial.exists() else 0
-    command=['tail','-c',f'+{offset+1}','--',source] if offset else ['cat','--',source]
-    with partial.open('ab') as stream:
-        subprocess.run([*SSH,*command],stdout=stream,check=True,timeout=180)
-    if checksum(partial)!=expected:
-        partial.unlink()
-        raise ValueError('回传内容与 DSW 原件指纹不一致。')
-    partial.replace(destination)
-    return expected
+        response = subprocess.check_output([*SSH, 'sha256sum', '--', source], timeout=30).decode().split()
+        if not response:
+            raise ValueError('DSW 未返回原文件指纹。')
+        expected = response[0]
+
+    def transfer(offset, stream):
+        command = ['tail', '-c', f'+{offset + 1}', '--', source] if offset else ['cat', '--', source]
+        subprocess.run([*SSH, *command], stdout=stream, check=True, timeout=180)
+
+    try:
+        return receive_artifact(destination, expected, transfer, resume=True)
+    except ArtifactMismatch as error:
+        raise ValueError(f'回传文件核验失败：{error}') from error
 
 
 def confirm_archive(identifier, digest, path):

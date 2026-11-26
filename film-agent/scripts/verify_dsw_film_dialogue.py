@@ -1,7 +1,6 @@
 """Independently transcribe the actual H3 audio on DSW."""
 import argparse
 import base64
-from hashlib import sha256
 import json
 import math
 import os
@@ -16,9 +15,12 @@ from media_segments import rounded_last_frame
 
 REMOTE = '/mnt/AIRSSD/user_workspace/liaolin2'
 REVIEW_ARCHIVE=Path('/mnt/AIRHDD/user_workspace/liaolin2/morpho-film-screenings')
-# The same worker module is available to the DSW CLIs and the resident process.
-if Path(REMOTE).is_dir():
-    sys.path.append(REMOTE)
+# Use the shared package in the canonical DSW workspace or the adjacent WSL source.
+_DSW_PERSONAL = Path(REMOTE)
+_SHARED_SOURCE = _DSW_PERSONAL if _DSW_PERSONAL.is_dir() else Path(__file__).resolve().parents[3] / 'book-video-agent'
+sys.path.insert(0, str(_SHARED_SOURCE))
+
+from media_harness_shared.media_io import file_sha256, local_media_input, media_tool, probe_json, source_signature
 
 
 def verify(media, expected, start, end, control_socket, *, on_dsw=False, expect_no_dialogue=False, approved_terms=(), gpu=None):
@@ -27,8 +29,17 @@ def verify(media, expected, start, end, control_socket, *, on_dsw=False, expect_
     if bool(normalized_words(expected)) == expect_no_dialogue:
         raise ValueError('请选择核查具体台词或核查无对白。')
     media = media.resolve(strict=True)
-    info=json.loads(subprocess.check_output(
-        ['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(media)],text=True,timeout=15))
+    if not media.is_file():
+        raise ValueError('转写须使用实际媒体文件。')
+    if on_dsw:
+        base = Path(REMOTE)
+        own_archive = media.is_relative_to(REVIEW_ARCHIVE) and media.stat().st_uid == os.getuid()
+        if base.resolve(strict=True) != base or not (media.is_relative_to(base) or own_archive):
+            raise ValueError('转写输入须来自个人工作区或个人展映归档。')
+    signature = source_signature(media)
+    source_options = local_media_input(media)
+    info = probe_json(media, text=True, timeout=15, executable=media_tool('ffprobe'),
+                      input_options=source_options)
     duration=float(info['format']['duration'])
     # Whole-source receipts conservatively protect all the original pauses.
     if end is None:
@@ -38,20 +49,19 @@ def verify(media, expected, start, end, control_socket, *, on_dsw=False, expect_
             or end>duration and not rounded_last_frame(info['streams'],duration,end)):
         raise ValueError('对白审看须在原片范围内，并且不超过 30 秒。')
     # Decode before seeking so AAC edit boundaries use decoded sample timestamps.
-    args = ['ffmpeg', '-v', 'error', '-nostdin', '-xerror', '-i', str(media),
+    args = [media_tool('ffmpeg'), '-v', 'error', '-nostdin', '-xerror', *source_options, '-i', str(media),
             '-ss', str(start), '-t', str(end - start)]
     wav = subprocess.run(args + ['-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-f', 'wav', '-'],
                          check=True, capture_output=True, timeout=45).stdout
     if not 0 < len(wav) <= 31 * 16000 * 2:
         raise ValueError('音频为空或超过30秒。请给出实际对白镜范围。')
 
+    digest = file_sha256(media)
+    if signature != source_signature(media):
+        raise ValueError('音频源在探测和解码期间已变化。')
     glossary = json.dumps([list(approved_terms), expected], ensure_ascii=True)
     encoded = base64.b64encode(wav)
     if on_dsw:
-        base = Path(REMOTE)
-        own_archive = media.is_relative_to(REVIEW_ARCHIVE) and media.stat().st_uid == os.getuid()
-        if base.resolve(strict=True) != base or not (media.is_relative_to(base) or own_archive):
-            raise ValueError('转写输入须来自个人工作区或个人展映归档。')
         from media_harness_shared.sensevoice_dsw import request, worker_command, worker_environment
 
         if gpu is not None:
@@ -70,19 +80,17 @@ def verify(media, expected, start, end, control_socket, *, on_dsw=False, expect_
             command.extend(['-S', control_socket])
         command.extend(['work_personal', remote])
         entry = read_worker(command, None, encoded)
+    if signature != source_signature(media):
+        raise ValueError('音频源在转写期间已变化。')
     transcript = entry['text']
     term_observations = entry.get('approved_term_evidence') or []
-    digest = sha256()
-    with media.open('rb') as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b''):
-            digest.update(chunk)
     if expect_no_dialogue:
         match = 'no_dialogue_detected' if not normalized_words(transcript) else 'unexpected_speech'
     else:
         match = mandarin_word_match(expected, transcript)
         if match=='mismatch' and term_observations:
             match='approved_term_homophone'
-    return {'file': media.name, 'sha256': digest.hexdigest(), 'model': 'SenseVoice',
+    return {'file': media.name, 'sha256': digest, 'model': 'SenseVoice',
             'start_seconds': start, 'end_seconds': end, 'expected': expected, 'transcript': transcript,
             'exact': match in {'exact','no_dialogue_detected'}, 'word_match': match,
             'expect_no_dialogue': expect_no_dialogue,'approved_term_evidence':term_observations}

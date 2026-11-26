@@ -39,10 +39,13 @@ def result(row):
 
 
 def verified(agent, output, key='artifact', digest='artifact_sha256'):
+    from media_harness_shared.artifact_receipts import ArtifactMismatch, verify_artifact
+
     path = agent.personal_file(output[key])
-    if fingerprint(path) != output[digest]:
-        raise ValueError(f'项目产物已变化：{path.name}。')
-    return path
+    try:
+        return verify_artifact(path, output[digest])
+    except ArtifactMismatch as error:
+        raise ValueError(f'项目产物已变化：{path.name}。') from error
 
 
 def bind(agent, db, project, spec):

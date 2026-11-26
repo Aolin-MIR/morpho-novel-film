@@ -1,0 +1,18 @@
+[Unit]
+Description=Morpho film local archive watcher
+After=morpho-film-studio-tunnel.service
+Wants=morpho-film-studio-tunnel.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=%h/projects/morpho-novel-film/film-agent
+Environment=MORPHO_FILM_CONTROL_SOCKET=%t/morpho-film-studio/control
+Environment=PYTHONUTF8=1
+ExecStart=/usr/bin/python3 -u %h/projects/morpho-novel-film/film-agent/scripts/readback_dsw_film.py --manifest-directory %h/.config/morpho-film/readback.d --continuous
+UMask=0077
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
