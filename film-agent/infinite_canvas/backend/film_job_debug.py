@@ -50,12 +50,14 @@ class JobTrace:
             stream.write(encode(row)+'\n')
 
     def save(self, label, value):
+        from media_harness_shared.atomic_files import write_text
+
         if isinstance(value,bytes):
             value=value.decode('utf-8',errors='replace')
         with self.lock:
             self.outputs+=1
             name=f'{self.outputs:04d}-{label}.txt'
-            (self.folder()/name).write_text(redact(value) if isinstance(value,str) else encode(value),encoding='utf-8')
+            write_text(self.folder() / name, redact(value) if isinstance(value, str) else encode(value))
         self.record('artifact',label=label,file=name)
         return name
 

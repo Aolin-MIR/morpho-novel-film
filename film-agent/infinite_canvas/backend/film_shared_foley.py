@@ -13,7 +13,7 @@ from film_job_debug import run_command, save
 PREFIX = 'readify-foley:'
 
 
-def library_request(**query):
+def catalogue_root():
     configured = os.environ.get('FILM_AUDIO_DRAMA_ROOT')
     if configured:
         root = Path(configured).resolve(strict=True)
@@ -22,20 +22,22 @@ def library_request(**query):
         if not on_dsw():
             return None
         root = Path(__file__).resolve().parents[5] / 'audio_drama'
-    python = root / '.venv/bin/python'
-    if not python.is_file():
+    return root
+
+
+def library_request(**query):
+    root = catalogue_root()
+    if root is None:
         return None
-    result = run_command([str(python), '-m', 'audio_drama.media_resources'],
-                         cwd=root, env={**os.environ,'PYTHONPATH':str(root)},
-                         input=json.dumps(dict(kind='sound', licensed=True, **query)),
-                         text=True, capture_output=True, check=True, timeout=12)
-    return json.loads(result.stdout)
+    from media_harness_shared.audio_library import catalogue_request
+
+    return catalogue_request(root, 'sound', licensed=True, timeout=12, run=run_command, **query)
 
 
 def candidates(source):
     try:
         reply = library_request(query=source, limit=8)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         save('foley-library-search-failure', {'query':source,'reason':str(error)})
         return {}
     if reply is None:
@@ -54,11 +56,13 @@ def resolve(ident, duration):
     asset = reply['asset']
     if type(asset.get('duration_s')) not in (float,int) or not .08 <= duration <= asset['duration_s']:
         raise ValueError('实录素材长度不足，需另选录音或调整可执行长度。')
-    path = Path(asset['path']).resolve(strict=True)
-    payload = path.read_bytes()
-    digest = sha256(payload).hexdigest()
-    if asset.get('sha256') not in (None,digest):
-        raise ValueError('拟音实录和登记版本不同。')
+    from media_harness_shared.audio_library import RecordingFingerprintMismatch, attest_recording
+
+    try:
+        path, digest = attest_recording(asset['path'], (catalogue_root(),),
+                                        expected=asset.get('sha256'), fingerprint=True)
+    except RecordingFingerprintMismatch as error:
+        raise ValueError('拟音实录和登记版本不同。') from error
     return path, asset, digest
 
 

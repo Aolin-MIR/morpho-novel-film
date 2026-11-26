@@ -4,12 +4,20 @@ from fractions import Fraction
 from math import isclose
 from tempfile import TemporaryDirectory
 import argparse
-import hashlib
 import json
 import re
 import shutil
 import subprocess
 import sys
+
+DSW_WORKSPACE = Path('/mnt/AIRSSD/user_workspace/liaolin2')
+MODULE = Path(__file__).resolve()
+if MODULE.is_relative_to(DSW_WORKSPACE):
+    sys.path.insert(0, str(DSW_WORKSPACE))
+elif MODULE.parents[3].name == 'morpho-novel-film':
+    sys.path.insert(0, str(MODULE.parents[4] / 'book-video-agent'))
+
+from media_harness_shared.media_io import file_sha256 as fingerprint, probe_json
 
 
 def last_video_frame_boundary(streams):
@@ -32,8 +40,7 @@ def rounded_last_frame(streams, container_duration, end):
 
 
 def prepare_segment(path, target, width, height, cut=None, narration=None, picture_filter=None, threads=None, normalize_clip=True):
-    probe=subprocess.run(['ffprobe','-v','error','-show_streams','-show_format','-of','json',str(path)],capture_output=True,text=True,check=True,timeout=30)
-    info=json.loads(probe.stdout)
+    info = probe_json(path, run=subprocess.run, text=True)
     if not any(s['codec_type']=='video' for s in info['streams']):raise ValueError('素材没有视频轨道。')
     duration=float(info.get('format',{}).get('duration',0))
     if not 0<duration<=60:raise ValueError('镜头时长无效或超过 60 秒。')
@@ -70,14 +77,6 @@ def prepare_segment(path, target, width, height, cut=None, narration=None, pictu
         command[command.index('-i'):command.index('-i')] = ['-threads', str(threads)]
         command[-1:-1] = ['-threads', str(threads)]
     subprocess.run(command,capture_output=True,check=True,timeout=180)
-
-
-def fingerprint(path):
-    digest = hashlib.sha256()
-    with path.open('rb') as source:
-        for block in iter(lambda: source.read(1024 * 1024), b''):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def concat_segments(paths, output, *, durations=None):
@@ -137,8 +136,7 @@ if __name__ == '__main__':
     parser.add_argument('workspace', type=Path)
     args = parser.parse_args()
     root = args.workspace.resolve(strict=True)
-    expected = Path('/mnt/AIRSSD/user_workspace/liaolin2')
-    if not root.is_relative_to(expected) or root == expected:
+    if not root.is_relative_to(DSW_WORKSPACE) or root == DSW_WORKSPACE:
         raise ValueError('Remote CPU work requires the personal project directory.')
     try:
         encode_request(root, json.load(sys.stdin))

@@ -60,20 +60,20 @@ def _clean(text: str) -> str:
 def _epub_text(raw: bytes) -> tuple[str, dict[str, str]]:
     """Read EPUB spine in reading order using only standard-library modules."""
     from io import BytesIO
+    from media_harness_shared.source_archive import ArchiveMemberTooLarge, declared_epub_package, read_member
+
     with zipfile.ZipFile(BytesIO(raw)) as archive:
         names = archive.namelist()
+
         def read_item(name, limit=MAX_SOURCE_CHARS * 4):
-            info = archive.getinfo(name)
-            if info.file_size > limit:
-                raise ValueError('EPUB 解压后的文本过大，请按卷导入；原文不会被截断')
-            with archive.open(name) as handle:
-                data = handle.read(limit + 1)
-            if len(data) > limit:
-                raise ValueError('EPUB 解压后的文本过大，请按卷导入')
-            return data
+            try:
+                return read_member(archive, name, limit=limit)
+            except ArchiveMemberTooLarge as exc:
+                raise ValueError('EPUB 解压后的文本过大，请按卷导入；原文不会被截断') from exc
+
         try:
             container = ElementTree.fromstring(read_item("META-INF/container.xml", 2_000_000))
-            opf = next((node.attrib.get("full-path") for node in container.iter() if node.tag.endswith("rootfile")), None)
+            opf = declared_epub_package(container)
         except Exception:
             opf = next((name for name in names if name.lower().endswith(".opf")), None)
         if not opf:

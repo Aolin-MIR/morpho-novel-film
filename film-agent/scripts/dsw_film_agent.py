@@ -841,10 +841,9 @@ def story_plan(inputs, out):
 
 def probe(path):
     from film_job_debug import run_command
+    from media_harness_shared.media_io import probe_json
 
-    result = run_command(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
-                            capture_output=True, check=True, timeout=30)
-    return json.loads(result.stdout)
+    return probe_json(path, run=run_command)
 
 
 def picture_crop(clip):
@@ -1994,6 +1993,7 @@ def production_revision():
         'scripts/film_style_review.py','scripts/render_film_foley.py','infinite_canvas/backend/novel_film.py',
         'infinite_canvas/backend/film_score.py','infinite_canvas/backend/rented_h3.py',
         'infinite_canvas/backend/film_speech.py','infinite_canvas/backend/film_cut_methods.py',
+        'infinite_canvas/backend/media_segments.py',
         'scripts/verify_dsw_film_dialogue.py',
         'infinite_canvas/backend/film_job_debug.py','infinite_canvas/backend/local_story_gateway.py',
         'infinite_canvas/backend/film_local_inference.py','infinite_canvas/backend/film_continuity_skill.py',
@@ -2004,7 +2004,8 @@ def production_revision():
         'skills/film-art-direction/references/continuity-cases.json',
     )
     return sha256(json_text([*(fingerprint(code/name) for name in modules),
-                            fingerprint(WORKSPACE/'media_harness_shared/model_routing.py')]).encode()).hexdigest()
+                            fingerprint(WORKSPACE/'media_harness_shared/model_routing.py'),
+                            fingerprint(WORKSPACE/'media_harness_shared/media_io.py')]).encode()).hexdigest()
 
 
 def work(db, lane, once, *, gpu=None):
