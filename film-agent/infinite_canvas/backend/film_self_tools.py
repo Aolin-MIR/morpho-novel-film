@@ -1,9 +1,10 @@
 """Agent-authored, evidence-verified data tools for film planning."""
 from datetime import datetime, timezone
-from hashlib import sha256
 from pathlib import Path
 import json
 import re
+
+from media_harness_shared.repair import json_digest as digest
 
 from film_edges import write_receipt
 from media_segments import fingerprint
@@ -17,11 +18,6 @@ OPS={
     'type':['value','is'], 'all':['list','test'], 'equal':['left','right'],
 }
 TYPES={'array':list,'object':dict,'integer':int,'string':str,'number':float,'boolean':bool,'null':type(None)}
-
-
-def digest(value):
-    payload=json.dumps(value,ensure_ascii=False,sort_keys=True,allow_nan=False)
-    return sha256(payload.encode()).hexdigest()
 
 
 def canonical_program(node):

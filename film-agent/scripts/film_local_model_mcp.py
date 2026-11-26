@@ -21,6 +21,7 @@ DSW_WORKSPACE = Path('/mnt/AIRSSD/user_workspace/liaolin2')
 if DSW_WORKSPACE.is_dir():
     sys.path.append(str(DSW_WORKSPACE))
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
 from media_harness_shared import mcp_media
 
 MODEL = 'Qwen/Qwen3.8-27B-FP8'
@@ -342,17 +343,21 @@ def project_workspace(root, workspace):
 
 
 def call_shared_media(root, name, arguments):
-    catalogue = root.parents[1] / 'audio_drama'
-    if name == 'search_audio_library':
-        return mcp_media.search_catalogue(catalogue, **arguments, licensed=True)
     inputs = dict(arguments)
-    workspace = project_workspace(root, inputs.pop('workspace'))
+    if name != 'search_audio_library':
+        workspace = project_workspace(root, inputs.pop('workspace'))
     if name == 'check_tts':
         return mcp_media.tts_for_workspace(workspace, **inputs)
     if name == 'probe_audio':
         return mcp_media.probe_for_workspace(workspace, **inputs)
+
+    from film_shared_foley import recording_catalogue
+
+    catalogue = recording_catalogue(root.parents[1] / 'audio_drama', timeout=35)
+    if name == 'search_audio_library':
+        return catalogue.search(**inputs)
     if name == 'audition_audio_library':
-        return mcp_media.audition_catalogue(workspace, catalogue, **inputs, licensed=True)
+        return catalogue.audition(workspace, **inputs)
     raise ValueError('未知电影媒体工具。')
 
 

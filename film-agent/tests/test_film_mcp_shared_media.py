@@ -65,28 +65,51 @@ def test_tts_passes_real_workspace_and_optional_fields_to_shared_contract(root, 
     assert result["structuredContent"] == {"result": evidence}
 
 
-def test_search_and_audition_keep_films_licensed_catalogue(root, monkeypatch):
+@pytest.mark.parametrize("override", [False, True])
+def test_search_and_audition_keep_films_licensed_catalogue(root, monkeypatch, override):
+    from media_harness_shared import audio_library
+    from film_shared_foley import candidates, resolve
+
     calls = []
+    registered = root.parents[1] / ("custom-catalogue" if override else "audio_drama")
+    registered.mkdir()
+    if override:
+        monkeypatch.setenv("FILM_AUDIO_DRAMA_ROOT", str(registered))
+    else:
+        monkeypatch.delenv("FILM_AUDIO_DRAMA_ROOT", raising=False)
+    monkeypatch.setenv("MORPHO_STORY_RUNTIME", "dsw-local")
+    recording = registered / "sound.wav"
+    recording.write_bytes(b"licensed recording")
+    asset = {"id": "sound-1", "path": str(recording), "duration_s": 2, "license": "CC0-1.0"}
 
-    def search(catalogue, *, kind, query, licensed):
-        calls.append(("search", catalogue, kind, query, licensed))
-        return {"assets": [{"id": "sound-1"}]}
+    def read(catalogue, *, kind, query, asset_id, limit, licensed, timeout, run):
+        assert licensed is True
+        calls.append((catalogue, kind, query, asset_id, timeout))
+        return {"asset": asset} if asset_id else {"assets": [asset]}
 
-    def audition(workspace, catalogue, *, kind, asset_id, licensed):
-        calls.append(("audition", workspace, catalogue, kind, asset_id, licensed))
+    def audition(workspace, kind, record, roots, seconds, offset):
+        assert (workspace, kind, record, roots) == (
+            root / "artifacts" / "sample", "sound", asset, (registered,),
+        )
         return {"audio": str(workspace / "audio-auditions" / "sound-1.wav")}
 
     monkeypatch.setattr(film_mcp, "lease", forbid_model)
-    monkeypatch.setattr(film_mcp.mcp_media, "search_catalogue", search)
-    monkeypatch.setattr(film_mcp.mcp_media, "audition_catalogue", audition)
+    monkeypatch.setattr(audio_library, "catalogue_request", read)
+    monkeypatch.setattr(audio_library, "audition_recording", audition)
     assert rpc(root, "search_audio_library", {"kind": "sound", "query": "开门"})["isError"] is False
     assert rpc(root, "audition_audio_library", {
         "workspace": "artifacts/sample", "kind": "sound", "asset_id": "sound-1",
     })["isError"] is False
-    assert calls == [
-        ("search", root.parents[1] / "audio_drama", "sound", "开门", True),
-        ("audition", root / "artifacts" / "sample", root.parents[1] / "audio_drama", "sound", "sound-1", True),
-    ]
+    if override:
+        assert resolve("readify-foley:sound-1", 0.1)[0] == recording
+        assert calls[-1] == (registered, "sound", "", "sound-1", 12)
+        source_description = "木" * 240
+        assert "readify-foley:sound-1" in candidates(source_description)
+        assert calls[-1] == (registered, "sound", source_description, "", 12)
+        too_long = rpc(root, "search_audio_library", {"kind": "sound", "query": source_description})
+        assert too_long["isError"] is True
+    assert calls[:2] == [(registered, "sound", "开门", "", 35),
+                         (registered, "sound", "", "sound-1", 35)]
 
 
 def test_outside_or_aliased_workspace_is_rejected_before_media_read(root, monkeypatch):

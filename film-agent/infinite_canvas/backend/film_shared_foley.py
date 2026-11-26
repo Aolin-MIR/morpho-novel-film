@@ -1,5 +1,6 @@
 """Search and materialize recorded effects from the authorized audiobook catalogue."""
 
+from functools import partial
 from hashlib import sha256
 import json
 import os
@@ -12,10 +13,12 @@ from film_job_debug import run_command, save
 PREFIX = 'readify-foley:'
 
 
-def catalogue_root():
+def catalogue_root(default=None):
     configured = os.environ.get('FILM_AUDIO_DRAMA_ROOT')
     if configured:
         root = Path(configured).resolve(strict=True)
+    elif default is not None:
+        root = default
     else:
         from local_story_gateway import on_dsw
         if not on_dsw():
@@ -24,22 +27,26 @@ def catalogue_root():
     return root
 
 
-def library_request(**query):
-    root = catalogue_root()
+def recording_catalogue(default=None, *, timeout=12, run=run_command):
+    root = catalogue_root(default)
     if root is None:
         return None
-    from media_harness_shared.audio_library import catalogue_request
+    from media_harness_shared.audio_library import RecordingCatalogue, catalogue_request
 
-    return catalogue_request(root, 'sound', licensed=True, timeout=12, run=run_command, **query)
+    return RecordingCatalogue(
+        (root,), partial(catalogue_request, root, licensed=True, timeout=timeout, run=run),
+        max_query_length=None,
+    )
 
 
 def candidates(source):
     try:
-        reply = library_request(query=source, limit=8)
+        catalogue = recording_catalogue()
+        if catalogue is None:
+            return {}
+        reply = catalogue.search('sound', query=source)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         save('foley-library-search-failure', {'query':source,'reason':str(error)})
-        return {}
-    if reply is None:
         return {}
     return {PREFIX+row['id']:{key:row.get(key) for key in
                               ('tags','duration_s','license','source_url','verified_semantics')}
@@ -49,16 +56,16 @@ def candidates(source):
 def resolve(ident, duration):
     if not isinstance(ident,str) or not ident.startswith(PREFIX):
         raise ValueError('录音必须引用原有的有声剧素材编号。')
-    reply = library_request(asset_id=ident.removeprefix(PREFIX))
-    if not reply:
+    catalogue = recording_catalogue()
+    if catalogue is None:
         raise ValueError('有声剧持证素材来源当前不可用。')
-    asset = reply['asset']
+    asset = catalogue.resolve('sound', ident.removeprefix(PREFIX))
     if type(asset.get('duration_s')) not in (float,int) or not .08 <= duration <= asset['duration_s']:
         raise ValueError('实录素材长度不足，需另选录音或调整可执行长度。')
     from media_harness_shared.audio_library import RecordingFingerprintMismatch, attest_recording
 
     try:
-        path, digest = attest_recording(asset['path'], (catalogue_root(),),
+        path, digest = attest_recording(asset['path'], catalogue.roots,
                                         expected=asset.get('sha256'), fingerprint=True)
     except RecordingFingerprintMismatch as error:
         raise ValueError('拟音实录和登记版本不同。') from error

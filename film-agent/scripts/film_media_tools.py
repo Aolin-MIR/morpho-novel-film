@@ -1,8 +1,9 @@
 """Author, prove and run bounded video tools against real, versioned footage."""
-from hashlib import sha256
 import json
 from math import isfinite
 from pathlib import Path
+
+from media_harness_shared.repair import evidence_json, json_digest
 
 from film_edges import write_receipt
 from film_project import job, result, verified
@@ -18,11 +19,11 @@ METHOD='pixel-layer/v1'
 
 
 def canonical(value):
-    return json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(',',':'),allow_nan=False)
+    return evidence_json(value, compact=True)
 
 
 def tool_id(program):
-    return sha256(canonical([METHOD,program]).encode()).hexdigest()[:28]
+    return json_digest([METHOD,program], compact=True)[:28]
 
 
 def check_program(program):
