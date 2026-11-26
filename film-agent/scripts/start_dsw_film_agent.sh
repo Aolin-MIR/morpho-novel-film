@@ -10,6 +10,20 @@ test "$(realpath -e "$root")" = "$root"
 test -f "$agent"
 test -f "$launcher"
 
+gpu_slots=(1)
+case "$#:${1:-}" in
+    0:) unset MORPHO_FILM_APPROVED_H3_GPU4 ;;
+    1:--use-approved-h3-gpu4)
+        export MORPHO_FILM_APPROVED_H3_GPU4=1
+        gpu_slots+=(4)
+        ;;
+    *) printf '用法: %s [--use-approved-h3-gpu4]\n' "$0" >&2; exit 2 ;;
+esac
+if [[ -f "$root/manual-queue-pause.json" ]]; then
+    printf '电影工作队列处于手动暂停状态。\n' >&2
+    exit 1
+fi
+
 # Workers import these lazily. Check the deployed modules together before accepting work.
 PYTHONPATH="$root/code/scripts:$root/code/infinite_canvas/backend" /usr/bin/python3 - <<'PYCODE'
 import dsw_film_agent
@@ -46,8 +60,7 @@ for lane in cpu research text text-repair planning planning-parallel planning-th
     fi
 done
 
-# Keep H3 video on GPU 1 and the explicitly assigned GPU 4.
-for gpu in 1 4; do
+for gpu in "${gpu_slots[@]}"; do
     port="$(bash "$launcher" "$gpu" --port)"
     session="morpho-h3-gpu$gpu"
     if curl --noproxy '*' -fsS -m 3 "http://127.0.0.1:$port/queue" >/dev/null 2>&1; then
@@ -81,7 +94,9 @@ PY
     fi
     worker="morpho-agent-video-gpu$gpu"
     if ! tmux has-session -t "=$worker" 2>/dev/null; then
-        tmux new-session -d -s "$worker" -c "$root" /usr/bin/python3 "$agent" work video --gpu "$gpu"
+        tmux new-session -d -s "$worker" -c "$root" \
+            env "MORPHO_FILM_APPROVED_H3_GPU4=${MORPHO_FILM_APPROVED_H3_GPU4:-0}" \
+            /usr/bin/python3 "$agent" work video --gpu "$gpu"
     fi
 done
 /usr/bin/python3 "$agent" gpu-status

@@ -50,6 +50,8 @@ LANES = {
     'film-look-redesign': 'picture',
 }
 H3_SLOTS = {0: 28188, 1: 28191}
+if os.environ.get('MORPHO_FILM_APPROVED_H3_GPU4') == '1':
+    H3_SLOTS[4] = 28194
 STORY_RETRY_DELAYS = (30, 120)
 VIDEO_LANE = 'video'
 PLANNING_LANES = ('planning', 'planning-parallel', 'planning-third')
@@ -458,7 +460,7 @@ def submit(db, spec, *, own_transaction=True):
 def claim(db, lane, gpu=None, *, accept_queued=True):
     """Take a job atomically and resume an interrupted render on its original GPU."""
     if (lane == VIDEO_LANE and gpu not in H3_SLOTS) or (lane != VIDEO_LANE and gpu is not None):
-        raise ValueError('视频 worker 须绑定已登记的 GPU 0 或 1。')
+        raise ValueError('视频 worker 须绑定已获授权的 H3 显卡。')
     with db:
         db.execute('BEGIN IMMEDIATE')
         if lane == VIDEO_LANE:
@@ -2169,7 +2171,7 @@ def main():
     diagnostics.add_argument('--offset',type=int,default=0)
     status = commands.add_parser('status')
     status.add_argument('id', nargs='?')
-    commands.add_parser('gpu-status', help='Show the two H3 queue slots.')
+    commands.add_parser('gpu-status', help='Show the configured H3 queue slots.')
     memory = commands.add_parser('experience', help='Read active experience and select reviewed methods.')
     memory.add_argument('stage', choices=sorted(film_experience.STAGES))
     memory.add_argument('--need', action='append', default=[])
@@ -2182,7 +2184,7 @@ def main():
     worker.add_argument('--once', action='store_true')
     args = parser.parse_args()
     if args.command == 'work' and (args.lane == VIDEO_LANE) != (args.gpu is not None):
-        parser.error('视频 worker 需要 --gpu 0 或 --gpu 1，其他 worker 不使用显卡。')
+        parser.error('视频 worker 需要指定已登记的 --gpu，其他 worker 不接受此参数。')
     if ROOT.resolve(strict=True) != ROOT or ROOT.stat().st_uid != os.getuid():
         raise PermissionError('Agent 须由 DSW 个人账号在其实际工作区启动。')
     os.umask(0o077)
