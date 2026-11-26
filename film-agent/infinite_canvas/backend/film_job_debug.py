@@ -16,14 +16,12 @@ PAGE = 10000
 ID = re.compile(r'[a-f0-9]{24}\Z')
 CODE_SUFFIXES = {'.py','.sh','.js','.ts'}
 TEXT_SUFFIXES = {'.json','.jsonl','.txt','.log','.md','.srt','.vtt'}
-SECRET = re.compile(
-    r'(?i)(\b(?:authorization|[A-Z0-9_-]*(?:api[_-]?key|access[_-]?token|password|secret))'
-    r'["\s]*[:=]["\s]*(?:bearer\s+)?|\bbearer\s+)[^\s"\\,;}\]]+'
-    r'|\bsk-[A-Za-z0-9_-]{8,}',re.IGNORECASE)
 
 
 def redact(value):
-    return SECRET.sub(lambda match:(match.group(1) or '')+'[redacted]',value)
+    from media_harness_shared.diagnostics import redact_credentials
+
+    return redact_credentials(value)
 
 
 def encode(value):
@@ -178,18 +176,9 @@ def read(agent,db,project,origin,target,path,offset=0):
         source=(base/relative).resolve(strict=True)
         if not source.is_relative_to(base) or source.suffix not in allowed or not source.is_file():
             raise ValueError('文件超出当前任务或项目源码的范围。')
-    with source.open('rb') as stream:
-        stream.seek(offset)
-        chunk=stream.read(PAGE)
-        end=stream.tell()
-        while chunk and end<source.stat().st_size:
-            extra=stream.read(1)
-            if not extra or extra[0]&0xc0!=0x80:
-                break
-            chunk+=extra
-            end+=1
-    return {'job':target,'path':path,'offset':offset,'next_offset':end if end<source.stat().st_size else None,
-            'text':redact(chunk.decode('utf-8',errors='replace'))}
+    from media_harness_shared.diagnostics import read_evidence_page
+
+    return {'job':target,'path':path,**read_evidence_page(source,offset,PAGE)}
 
 
 def media_candidates(agent,db,project,row):

@@ -2164,7 +2164,7 @@ def main():
     resume = commands.add_parser('resume-story-outline')
     resume.add_argument('id')
     commands.add_parser('film-tools')
-    commands.add_parser('film-mcp', help='List the MCP methods and stdio entry point for the local Qwen service.')
+    commands.add_parser('film-mcp', help='List the MCP model and shared media tools and their stdio entry point.')
     diagnostics=commands.add_parser('job-debug')
     diagnostics.add_argument('id')
     diagnostics.add_argument('--job')
@@ -2295,7 +2295,7 @@ def main():
         elif args.command == 'film-mcp':
             import film_local_model_mcp
             print(json_text({'command':sys.executable,
-                             'args':[str(Path(film_local_model_mcp.__file__).resolve()),'--root',str(ROOT)],
+                             'args':['-E',str(Path(film_local_model_mcp.__file__).resolve()),'--root',str(ROOT)],
                              'tools':list(film_local_model_mcp.TOOLS.values())}))
         elif args.command == 'job-debug':
             from film_job_debug import index, read

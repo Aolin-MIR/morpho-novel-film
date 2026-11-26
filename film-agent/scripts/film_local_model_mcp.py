@@ -1,4 +1,4 @@
-"""DSW stdio MCP for optional, GPU-leased Qwen film work."""
+"""Film stdio MCP for shared media checks and optional local Qwen work."""
 
 import argparse
 from contextlib import contextmanager
@@ -16,6 +16,12 @@ import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+DSW_WORKSPACE = Path('/mnt/AIRSSD/user_workspace/liaolin2')
+if DSW_WORKSPACE.is_dir():
+    sys.path.append(str(DSW_WORKSPACE))
+
+from media_harness_shared import mcp_media
 
 MODEL = 'Qwen/Qwen3.8-27B-FP8'
 DRAFT = 'incoai/Qwen3.8-27B-DFlash2'
@@ -41,7 +47,7 @@ def tool(name, description, properties):
                             'required': list(properties), 'additionalProperties': False}}
 
 
-TOOLS = {
+LOCAL_TOOLS = {
     'local_model_status': tool('local_model_status', '查看本地 Qwen 权重、运行时和空闲卡。只读，不启动 GPU。', {}),
     'film_segment_draft': tool('film_segment_draft', '根据已通过的素材写一个独立的小段台本或分镜草案。结果仅供复核。',
                                {'brief': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
@@ -49,6 +55,26 @@ TOOLS = {
     'film_hold_advice': tool('film_hold_advice', '只按已验证的进度元数据建议怎样保留断点和推进独立场次，不接收被拦原文。',
                              HOLD_FIELDS),
 }
+
+
+def shared_tool(name, description, schema, *, needs_workspace=False):
+    if needs_workspace:
+        description = 'workspace 为已有电影项目目录。' + description
+        schema = mcp_media.with_workspace(schema)
+    return {'name': name, 'description': description, 'inputSchema': schema}
+
+
+MEDIA_TOOLS = {
+    'check_tts': shared_tool('check_tts', mcp_media.TTS_DESCRIPTION, mcp_media.TTS_SCHEMA,
+                             needs_workspace=True),
+    'probe_audio': shared_tool('probe_audio', mcp_media.PROBE_DESCRIPTION, mcp_media.PROBE_SCHEMA,
+                               needs_workspace=True),
+    'search_audio_library': shared_tool('search_audio_library', mcp_media.SEARCH_DESCRIPTION,
+                                        mcp_media.SEARCH_SCHEMA),
+    'audition_audio_library': shared_tool('audition_audio_library', mcp_media.AUDITION_DESCRIPTION,
+                                          mcp_media.AUDITION_SCHEMA, needs_workspace=True),
+}
+TOOLS = {**LOCAL_TOOLS, **MEDIA_TOOLS}
 
 
 class ToolUnavailable(Exception):
@@ -284,8 +310,12 @@ def complete(root, system, inputs, *, verify_speculation=False):
 
 
 def validate_arguments(name, arguments):
-    properties = TOOLS[name]['inputSchema']['properties']
-    if not isinstance(arguments, dict) or arguments.keys() != properties.keys():
+    schema = TOOLS[name]['inputSchema']
+    if name in MEDIA_TOOLS:
+        return mcp_media.validate_arguments(schema, arguments)
+    properties = schema['properties']
+    if (not isinstance(arguments, dict) or not set(schema['required']).issubset(arguments)
+            or not arguments.keys() <= properties.keys()):
         raise ValueError('参数必须与工具合同一致。')
     for key, spec in properties.items():
         value = arguments[key]
@@ -298,10 +328,38 @@ def validate_arguments(name, arguments):
             valid = type(value) is bool
         if not valid:
             raise ValueError(f'工具参数无效：{key}。')
+    return arguments
+
+
+def project_workspace(root, workspace):
+    if not isinstance(workspace, str) or not workspace.strip():
+        raise ValueError('workspace 须为已有电影项目目录。')
+    selected = root / workspace
+    project_roots = (root / 'artifacts', root.parent / 'projects')
+    if selected.parent not in project_roots or selected.resolve(strict=True) != selected or not selected.is_dir():
+        raise ValueError('workspace 须指向 artifacts 或 projects 内的一个实际电影项目。')
+    return selected
+
+
+def call_shared_media(root, name, arguments):
+    catalogue = root.parents[1] / 'audio_drama'
+    if name == 'search_audio_library':
+        return mcp_media.search_catalogue(catalogue, **arguments, licensed=True)
+    inputs = dict(arguments)
+    workspace = project_workspace(root, inputs.pop('workspace'))
+    if name == 'check_tts':
+        return mcp_media.tts_for_workspace(workspace, **inputs)
+    if name == 'probe_audio':
+        return mcp_media.probe_for_workspace(workspace, **inputs)
+    if name == 'audition_audio_library':
+        return mcp_media.audition_catalogue(workspace, catalogue, **inputs, licensed=True)
+    raise ValueError('未知电影媒体工具。')
 
 
 def call(root, name, arguments):
-    validate_arguments(name, arguments)
+    arguments = validate_arguments(name, arguments)
+    if name in MEDIA_TOOLS:
+        return call_shared_media(root, name, arguments)
     if name == 'local_model_status':
         return status(root)
     instructions = {
@@ -330,12 +388,14 @@ def rpc(root, message):
             return {**envelope, 'error': {'code': -32602, 'message': 'Unknown tool'}}
         try:
             output = call(root, name, params.get('arguments', {}))
+            if name in MEDIA_TOOLS:
+                output = {'result': output}
         except ToolUnavailable as exc:
             output = exc.result
-        except (ValueError, OSError) as exc:
+        except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             output = {'status': 'error', 'reason': str(exc)}
         result = {'content': [{'type': 'text', 'text': json_text(output)}], 'structuredContent': output,
-                  'isError': output['status'] in {'error', 'unavailable'} and name != 'local_model_status'}
+                  'isError': output.get('status') in {'error', 'unavailable'} and name != 'local_model_status'}
     elif method == 'ping':
         result = {}
     else:
@@ -409,6 +469,9 @@ def main():
 
     os.umask(0o077)
     signal.signal(signal.SIGTERM, shutdown)
+    if root.is_relative_to(DSW_WORKSPACE):
+        media_bin = DSW_WORKSPACE / 'morpho-h3' / 'cpu-edit' / 'bin'
+        os.environ['PATH'] = os.pathsep.join((str(media_bin), os.environ.get('PATH', os.defpath)))
     if args.smoke:
         deadline = time.monotonic() + args.wait
         while True:

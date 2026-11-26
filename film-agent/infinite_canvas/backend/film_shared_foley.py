@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from tempfile import TemporaryDirectory
 
 from film_edges import write_receipt
 from film_job_debug import run_command, save
@@ -70,16 +69,13 @@ def materialize(ident, duration, source, out):
     recording, asset, digest = resolve(ident, duration)
     key = sha256(json.dumps([ident,duration,digest],ensure_ascii=False).encode()).hexdigest()[:24]
     target = out / f'recorded-foley-{key}.wav'
-    with TemporaryDirectory(dir=out) as work:
-        wav = Path(work) / target.name
-        run_command(['ffmpeg','-v','error','-nostdin','-i',str(recording),'-t',str(duration),
-                     '-ac','1','-ar','48000','-c:a','pcm_s16le',str(wav)],check=True,timeout=30)
-        if wav.stat().st_size <= 44:
-            raise ValueError('拟音截取没有产生有效音频。')
-        wav.replace(target)
+    from media_harness_shared.audio_library import cut_pcm_recording
+
+    cut_digest, _ = cut_pcm_recording(recording, target, duration, channels=1, sample_rate=48000,
+                                      timeout=30, run=run_command, expected_source_sha256=digest)
     write_receipt(target.with_suffix('.generation.json'), {
         'origin':'audio_drama.sound_library','asset':ident,'source':source,
-        'recording_sha256':digest,'sha256':sha256(target.read_bytes()).hexdigest(),
+        'recording_sha256':digest,'sha256':cut_digest,
         **{key:asset.get(key) for key in ('license','license_url','source_url','attribution')},
     })
     return target
