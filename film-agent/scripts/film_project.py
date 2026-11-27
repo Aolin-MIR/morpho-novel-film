@@ -1554,7 +1554,8 @@ def advance(agent,db,row,spec,out):
     if set(spec.get('reuse',{}))-shots.keys():
         stop(out,state,'复用镜头未在台本中登记',{'input':list(spec['reuse'])})
     from film_production_checklist import production_order
-    capture_order=production_order(agent,db,project,row['id'],state,out,plan,plan_file,shots)
+    capture_order=production_order(agent,db,project,row['id'],state,out,plan,plan_file,shots,
+                                   reuse=spec.get('reuse', {}))
     start_narration(agent,db,project,spec,plan,shots,state,out)
     needed={key for ident,shot in shots.items() if ident not in spec.get('reuse',{}) for key in shot['reference_ids']}
     bible=production_bible(agent,project,plan['bible'])

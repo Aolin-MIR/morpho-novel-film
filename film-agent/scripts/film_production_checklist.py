@@ -241,16 +241,22 @@ def run_brief(agent, db, row, inputs, out):
     return {'artifact':str(receipt),'artifact_sha256':fingerprint(receipt)}
 
 
-def production_order(agent, db, project, production, state, out, plan, plan_file, shots):
+def production_order(agent, db, project, production, state, out, plan, plan_file, shots, *, reuse=()):
     from film_project import enqueue, job, result, verified
 
     source_sha256=fingerprint(plan_file)
     plan_units(out,plan,source_sha256)
-    if state.get('brief_scope')!=source_sha256:
-        state['production_brief']=enqueue(agent,db,project,'film-checklist-brief',
-            {'production':production,'plan':str(plan_file),'plan_sha256':source_sha256})
-        state['brief_scope']=source_sha256
-        state.get('checklist_decisions',{}).pop('priority',None)
+    if state.get('brief_scope') != source_sha256:
+        state.pop('production_brief', None)
+        state.get('checklist_decisions', {}).pop('priority', None)
+        state['brief_scope'] = source_sha256
+    if not state.get('production_brief'):
+        # Existing renders already own their queue positions. Reused takes never enter capture.
+        pending = shots.keys() - state.get('renders', {}).keys() - set(reuse)
+        if len(pending) < 2:
+            return list(shots)
+        state['production_brief'] = enqueue(agent, db, project, 'film-checklist-brief', {
+            'production': production, 'plan': str(plan_file), 'plan_sha256': source_sha256})
     child=job(db,state['production_brief'])
     if child['state']!='completed':
         return list(shots)

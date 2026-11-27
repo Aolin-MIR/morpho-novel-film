@@ -1,9 +1,15 @@
 """Review a specific narrative question against a named version of the cut."""
+from base64 import b64encode
+from fractions import Fraction
+import json
 import os
 from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
 
 from film_edge_repair import sample
 from film_edges import write_receipt
+import film_timeline_access
 from film_timeline_access import FPS, extract_continuous
 from media_segments import fingerprint
 
@@ -66,6 +72,46 @@ def cut_frame_count(agent, source):
     return int(frames)
 
 
+def continuous_evidence(agent, source, digest, start, stop, out):
+    clip = out / 'event.mp4'
+    receipt = out / 'event-review.json'
+    binding = {'source': str(source), 'source_sha256': digest, 'frames': [start, stop],
+               'fps': FPS, 'clip': str(clip),
+               'extractor_sha256': fingerprint(Path(film_timeline_access.__file__))}
+    recorded = json.loads(receipt.read_text()) if receipt.is_file() else {}
+    if (all(recorded.get(key) == value for key, value in binding.items())
+            and clip.is_file() and fingerprint(clip) == recorded.get('clip_sha256')):
+        return {**binding, 'clip_sha256': recorded['clip_sha256']}
+    with TemporaryDirectory(dir=out) as temp:
+        candidate = Path(temp) / clip.name
+        extract_continuous(source, start, stop, candidate)
+        if cut_frame_count(agent, candidate) != stop - start or fingerprint(source) != digest:
+            raise ValueError('事件证据没有覆盖指定版本的完整源帧。')
+        clip_sha256 = fingerprint(candidate)
+        candidate.replace(clip)
+    return {**binding, 'clip_sha256': clip_sha256}
+
+
+def review_images(clip, points, start, out):
+    from media_harness_shared.frames import extract_indexed_frames
+
+    # A seek by time is equivalent to a display-frame index only on this clock.
+    result = subprocess.run(
+        ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_packets', '-show_entries',
+         'stream=time_base:packet=pts:format=start_time', '-of', 'json', str(clip)],
+        capture_output=True, check=True, timeout=30)
+    clock = json.loads(result.stdout)
+    pts = sorted(packet['pts'] for packet in clock['packets'] if 'pts' in packet)
+    tick = Fraction(clock['streams'][0]['time_base']) * FPS
+    if (clock['format'].get('start_time') is None or Fraction(clock['format']['start_time']) != 0
+            or len(pts) != len(clock['packets']) or not pts
+            or any(timestamp * tick != index for index, timestamp in enumerate(pts))):
+        return [sample(clip, (frame - start) / FPS) for frame in points]
+    with TemporaryDirectory(dir=out) as temp:
+        samples = extract_indexed_frames(clip, [frame - start for frame in points], temp, width=768)
+        return [b64encode(samples[frame - start].read_bytes()).decode('ascii') for frame in points]
+
+
 def run(agent, inputs, out):
     from local_story_gateway import active_model, generate_json
     from media_harness_shared.frames import STABLE_OCCLUSION_REVIEW
@@ -77,14 +123,10 @@ def run(agent, inputs, out):
     start, stop = inputs['frames']
     if stop > cut_frame_count(agent, source):
         raise ValueError('所请求的事件区间超过本版成片。')
-    clip = out / 'event.mp4'
-    extract_continuous(source, start, stop, clip)
-    if cut_frame_count(agent, clip) != stop - start or fingerprint(source) != digest:
-        raise ValueError('事件证据没有覆盖指定版本的完整源帧。')
+    evidence = continuous_evidence(agent, source, digest, start, stop, out)
+    clip = Path(evidence['clip'])
     points = sorted({start + round((stop - start - 1) * index / 7) for index in range(8)})
-    evidence = {'source': str(source), 'source_sha256': digest, 'frames': [start, stop],
-                'fps': FPS, 'clip': str(clip), 'clip_sha256': fingerprint(clip),
-                'sampled_source_frames': points, 'question': inputs['question']}
+    evidence.update(sampled_source_frames=points, question=inputs['question'])
     pending = out / 'event-review.json'
     write_receipt(pending, {**evidence, 'state': 'continuous_clip_ready'})
     if speech := inputs.get('dialogue'):
@@ -102,7 +144,7 @@ def run(agent, inputs, out):
             '\"next\":\"需要的最小后续动作或写无\"}。'
             + agent.json_text({'question': inputs['question'], 'source_frames': points,
                                'audio': evidence.get('audio')}), 3500,
-            images=[sample(clip, (frame - start) / FPS) for frame in points],
+            images=review_images(clip, points, start, out),
         )
     assessment = validate_assessment(raw, points)
     write_receipt(pending, {**evidence, **assessment, 'model': active_model(visual=True), 'state': 'scoped_event_review'})
