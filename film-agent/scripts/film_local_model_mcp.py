@@ -1,4 +1,4 @@
-"""Film stdio MCP for shared media checks and optional local Qwen work."""
+"""Film stdio MCP for shared media, production models and evidence."""
 
 import argparse
 from contextlib import contextmanager
@@ -7,14 +7,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import secrets
 import signal
-import socket
 import subprocess
 import sys
-import tempfile
 import time
-from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 DSW_WORKSPACE = Path('/mnt/AIRSSD/user_workspace/liaolin2')
@@ -22,7 +18,7 @@ if DSW_WORKSPACE.is_dir():
     sys.path.append(str(DSW_WORKSPACE))
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
-from media_harness_shared import mcp_media
+from media_harness_shared import mcp_media, qwen_mcp
 
 MODEL = 'Qwen/Qwen3.8-27B-FP8'
 DRAFT = 'incoai/Qwen3.8-27B-DFlash2'
@@ -49,8 +45,8 @@ def tool(name, description, properties):
 
 
 LOCAL_TOOLS = {
-    'local_model_status': tool('local_model_status', '查看本地 Qwen 权重、运行时和空闲卡。只读，不启动 GPU。', {}),
-    'film_segment_draft': tool('film_segment_draft', '根据已通过的素材写一个独立的小段台本或分镜草案。结果仅供复核。',
+    'local_model_status': tool('local_model_status', '查看旧本地模型的运行状态。只读，不启动 GPU。', {}),
+    'film_segment_draft': tool('film_segment_draft', '用正式制作模型根据已通过的素材写一个独立的小段台本或分镜草案。结果仅供复核。',
                                {'brief': {'type': 'string', 'minLength': 1, 'maxLength': 4000},
                                 'approved_material': {'type': 'string', 'minLength': 1, 'maxLength': 12000}}),
     'film_hold_advice': tool('film_hold_advice', '只按已验证的进度元数据建议怎样保留断点和推进独立场次，不接收被拦原文。',
@@ -75,7 +71,7 @@ MEDIA_TOOLS = {
     'audition_audio_library': shared_tool('audition_audio_library', mcp_media.AUDITION_DESCRIPTION,
                                           mcp_media.AUDITION_SCHEMA, needs_workspace=True),
 }
-TOOLS = {**LOCAL_TOOLS, **MEDIA_TOOLS}
+TOOLS = {**LOCAL_TOOLS, **MEDIA_TOOLS, **qwen_mcp.TOOLS}
 
 
 class ToolUnavailable(Exception):
@@ -160,7 +156,7 @@ def runtime_files(root):
 @contextmanager
 def lease(root, *, probe=False):
     if (root / 'vision-service' / 'local-qwen-retired').exists():
-        raise ToolUnavailable('local_qwen_retired', detail='DSW 本地 Qwen 已停用。文本请使用公司 Qwen 服务。')
+        raise ToolUnavailable('local_qwen_retired', detail='DSW 本地 Qwen 已停用。文字制作由共享模型策略选择。')
     folder = root / 'local-model'
     folder.mkdir(mode=0o700, exist_ok=True)
     with (folder / 'mcp-gpu.lock').open('a') as stream:
@@ -242,77 +238,27 @@ def wait_for_engine(process, port, key, log, timeout=START_TIMEOUT):
     raise ToolUnavailable('vllm_start_timeout', model=MODEL, log=str(log))
 
 
-def speculation_counts(port, key):
-    metrics = request(port, key, '/metrics', parse_json=False)
-    counters = {'vllm:spec_decode_num_draft_tokens_total': 0,
-                'vllm:spec_decode_num_accepted_tokens_total': 0}
-    for line in metrics.splitlines():
-        if not line or line.startswith('#'):
-            continue
-        sample, _, value = line.rpartition(' ')
-        name = sample.split('{', 1)[0]
-        if name in counters:
-            counters[name] += int(float(value))
-    return tuple(counters.values())
+def complete(system, inputs, *, timeout=RESPONSE_TIMEOUT):
+    from media_harness_shared.model_policy import model_for
+    from media_harness_shared.model_routing import chat
 
-
-def complete(root, system, inputs, *, verify_speculation=False):
-    with lease(root):
-        current = eligibility(root)
-        if current['status'] != 'available':
-            raise ToolUnavailable('local_model_unavailable', **{k: current[k] for k in ('model','reasons','gpus')})
-        gpu = next(row for row in current['gpus'] if row['idle'])
-        engine, weights, drafter, _ = runtime_files(root)
-        config = {'method': 'dflash', 'model': str(drafter), 'num_speculative_tokens': DRAFT_TOKENS}
-        payload = {'model': MODEL, 'messages': [{'role': 'system', 'content': system},
-                   {'role': 'user', 'content': json_text(inputs)}], 'max_tokens': 1800,
-                   'temperature': 0.25, 'chat_template_kwargs': {'enable_thinking': False}}
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-        key = secrets.token_urlsafe(24)
-        folder = root / 'local-model' / 'logs'
-        folder.mkdir(mode=0o700, exist_ok=True)
-        with tempfile.NamedTemporaryFile(prefix='qwen-', suffix='.log', dir=folder, delete=False) as log:
-            env = {**child_environment(root, gpu), 'VLLM_API_KEY': key}
-            process = subprocess.Popen(
-                [str(engine), 'serve', str(weights), '--served-model-name', MODEL, '--host', '127.0.0.1',
-                 '--port', str(port), '--language-model-only', '--max-model-len', '8192', '--max-num-seqs', '1',
-                 '--gpu-memory-utilization', '0.7', '--enforce-eager', '--disable-log-requests',
-                 '--speculative-config', json_text(config)],
-                cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            try:
-                wait_for_engine(process, port, key, log.name)
-                try:
-                    started = time.monotonic()
-                    response = request(port, key, '/v1/chat/completions', payload=payload, timeout=RESPONSE_TIMEOUT)
-                    choice = response['choices'][0]
-                    text = choice['message']['content']
-                except (HTTPError, URLError, OSError, ValueError, KeyError, TypeError, IndexError) as exc:
-                    raise ToolUnavailable('inference_failed', model=MODEL, log=log.name,
-                                          error=type(exc).__name__) from exc
-                if not isinstance(text, str) or not text.strip() or choice.get('finish_reason') != 'stop':
-                    raise ToolUnavailable('incomplete_output', model=MODEL, log=log.name,
-                                          finish_reason=choice.get('finish_reason'))
-                receipt = {'status': 'completed', 'model': MODEL, 'gpu': gpu['index'], 'drafter': DRAFT,
-                           'configured_draft_tokens': DRAFT_TOKENS, 'role': 'candidate_only', 'text': text,
-                           'completion_tokens': response.get('usage', {}).get('completion_tokens'),
-                           'generation_seconds': round(time.monotonic() - started, 3)}
-                if verify_speculation:
-                    drafted, accepted = speculation_counts(port, key)
-                    if drafted <= 0 or accepted <= 0:
-                        raise ToolUnavailable('speculation_not_verified', log=log.name, drafted=drafted, accepted=accepted)
-                    receipt.update(draft_tokens=drafted, accepted_tokens=accepted)
-                return receipt
-            finally:
-                stop_child(process)
+    started = time.monotonic()
+    primary = model_for('production')
+    route = {'model': primary, 'primary_model': primary}
+    answer = chat(primary, [
+        {'role': 'system', 'content': system + ' 返回 JSON，其中 text 是非空中文正文。'},
+        {'role': 'user', 'content': json_text(inputs)},
+    ], 1800, timeout=timeout, on_route=route.update)
+    text = answer.get('text')
+    if not isinstance(text, str) or not text.strip():
+        raise ToolUnavailable('incomplete_output', model=route['model'])
+    return {'status': 'completed', **route, 'role': 'candidate_only', 'text': text.strip(),
+            'generation_seconds': round(time.monotonic() - started, 3)}
 
 
 def validate_arguments(name, arguments):
     schema = TOOLS[name]['inputSchema']
-    if name in MEDIA_TOOLS:
+    if name in MEDIA_TOOLS or name in qwen_mcp.TOOLS:
         return mcp_media.validate_arguments(schema, arguments)
     properties = schema['properties']
     if (not isinstance(arguments, dict) or not set(schema['required']).issubset(arguments)
@@ -363,6 +309,8 @@ def call_shared_media(root, name, arguments):
 
 def call(root, name, arguments):
     arguments = validate_arguments(name, arguments)
+    if name in qwen_mcp.TOOLS:
+        return qwen_mcp.call(name, arguments)
     if name in MEDIA_TOOLS:
         return call_shared_media(root, name, arguments)
     if name == 'local_model_status':
@@ -374,7 +322,7 @@ def call(root, name, arguments):
                              '提出保留已通过结果、继续独立段落及查验记录的方法。'
                              '未知内容不作推测。不得授权清除隔离或重复提交受限原请求。'),
     }
-    return complete(root, instructions[name], arguments)
+    return complete(instructions[name], arguments)
 
 
 def rpc(root, message):
@@ -398,7 +346,15 @@ def rpc(root, message):
         except ToolUnavailable as exc:
             output = exc.result
         except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            from media_harness_shared.model_policy import timeout_guidance
+
             output = {'status': 'error', 'reason': str(exc)}
+            if guidance := timeout_guidance(exc):
+                output['decision_guidance'] = guidance
+                if hasattr(exc, 'status'):
+                    output['failure'] = {'status': exc.status, 'body': exc.body}
+                else:
+                    output['failure'] = {'type': 'TimeoutError', 'message': str(exc)}
         result = {'content': [{'type': 'text', 'text': json_text(output)}], 'structuredContent': output,
                   'isError': output.get('status') in {'error', 'unavailable'} and name != 'local_model_status'}
     elif method == 'ping':
@@ -460,8 +416,8 @@ def invoke(root, name, arguments):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', required=True, type=Path)
-    parser.add_argument('--smoke', action='store_true', help='Verify a real inference and DFlash2 counters.')
-    parser.add_argument('--wait', type=int, default=0, help='Seconds to wait for an idle card and ready runtime.')
+    parser.add_argument('--smoke', action='store_true', help='Verify the shared production model with a film draft.')
+    parser.add_argument('--wait', type=int, default=0, help='Optional timeout in seconds for --smoke.')
     args = parser.parse_args()
     if args.wait < 0 or (args.wait and not args.smoke):
         parser.error('--wait requires --smoke and must be nonnegative')
@@ -478,21 +434,12 @@ def main():
         media_bin = DSW_WORKSPACE / 'morpho-h3' / 'cpu-edit' / 'bin'
         os.environ['PATH'] = os.pathsep.join((str(media_bin), os.environ.get('PATH', os.defpath)))
     if args.smoke:
-        deadline = time.monotonic() + args.wait
-        while True:
-            current = status(root)
-            if current['status'] == 'available':
-                break
-            if time.monotonic() >= deadline:
-                print(json_text(current))
-                raise SystemExit(2)
-            time.sleep(min(30, max(0, deadline - time.monotonic())))
         try:
-            report = complete(root, '写一段简短连贯的中文电影台本。', {
+            report = complete('写一段简短连贯的中文电影台本。', {
                 'brief': '一位离乡的钟表匠在旧车站发现候车厅的钟比自己的怀表慢了三分钟。'
                          '写三段可拍的动作和一句简短对白，说明他怎样决定是否上车。'},
-                verify_speculation=True)
-        except (ToolUnavailable, OSError, ValueError) as exc:
+                timeout=args.wait or RESPONSE_TIMEOUT)
+        except (ToolUnavailable, OSError, ValueError, RuntimeError) as exc:
             print(json_text(exc.result if isinstance(exc, ToolUnavailable)
                             else {'status': 'unavailable', 'reason': str(exc)}))
             raise SystemExit(3) from exc

@@ -64,27 +64,6 @@ def _compact_text(value: Any, limit: int = 280) -> str:
     return f"{text[:limit].rstrip()}..."
 
 
-def _parse_json_loose(text: str) -> Any | None:
-    raw = _normalize_text(text)
-    if not raw:
-        return None
-    raw = re.sub(r"^```json\s*", "", raw, flags=re.I)
-    raw = re.sub(r"^```\s*", "", raw)
-    raw = re.sub(r"\s*```$", "", raw)
-    try:
-        return json.loads(raw)
-    except Exception:
-        pass
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        try:
-            return json.loads(raw[start : end + 1])
-        except Exception:
-            return None
-    return None
-
-
 def _cache_get(key: str) -> Any | None:
     item = _CACHE.get(key)
     if not item:
@@ -141,77 +120,6 @@ def _http_client(timeout: httpx.Timeout) -> httpx.Client:
         },
         follow_redirects=True,
     )
-
-
-def _qwen_api_key() -> str:
-    return (
-        _normalize_text(os.getenv("DASHSCOPE_API_KEY"))
-        or _normalize_text(os.getenv("QWEN_API_KEY"))
-        or _normalize_text(os.getenv("TONGYI_API_KEY"))
-    )
-
-
-def _qwen_workspace_id() -> str:
-    return (
-        _normalize_text(os.getenv("DASHSCOPE_WORKSPACE_ID"))
-        or _normalize_text(os.getenv("QWEN_WORKSPACE_ID"))
-        or _normalize_text(os.getenv("BAILIAN_WORKSPACE_ID"))
-    )
-
-
-def _qwen_responses_base_url() -> str:
-    return (
-        _normalize_text(os.getenv("QWEN_RESPONSES_BASE_URL"))
-        or _normalize_text(os.getenv("DASHSCOPE_RESPONSES_BASE_URL"))
-        or "https://dashscope.aliyuncs.com/compatible-mode/v1"
-    )
-
-
-def _qwen_web_search_model() -> str:
-    return (
-        _normalize_text(os.getenv("QWEN_WEB_SEARCH_MODEL"))
-        or _normalize_text(os.getenv("LLM_MODEL"))
-        or "qwen3.5-plus"
-    )
-
-
-def _qwen_tools_available() -> bool:
-    # DashScope responses web tools require workspaceid for this integration path.
-    return bool(_qwen_api_key() and _qwen_workspace_id())
-
-
-def _qwen_search_timeout() -> httpx.Timeout:
-    raw = _normalize_text(os.getenv("QWEN_WEB_SEARCH_TIMEOUT_SECONDS")) or "90"
-    try:
-        seconds = max(30.0, min(300.0, float(raw)))
-    except Exception:
-        seconds = 90.0
-    return httpx.Timeout(seconds, connect=min(20.0, seconds), read=seconds)
-
-
-def _extract_response_output_text(payload: dict[str, Any]) -> str:
-    text = _normalize_text(payload.get("output_text"))
-    if text:
-        return text
-    output = payload.get("output")
-    if not isinstance(output, list) and isinstance(payload.get("response"), dict):
-        output = payload.get("response", {}).get("output")
-    if not isinstance(output, list):
-        return ""
-    chunks = []
-    for item in output:
-        if not isinstance(item, dict) or item.get("type") != "message":
-            continue
-        for part in item.get("content") or []:
-            if not isinstance(part, dict):
-                continue
-            if isinstance(part.get("text"), str):
-                chunks.append(part.get("text"))
-            elif isinstance(part.get("text"), dict):
-                chunks.append(_normalize_text(part.get("text", {}).get("value")))
-            elif isinstance(part.get("content"), str):
-                chunks.append(part.get("content"))
-    return "\n".join(chunk for chunk in chunks if _normalize_text(chunk)).strip()
 
 
 def _strip_tags(value: str) -> str:
@@ -455,34 +363,6 @@ def _search_bing_rss(query: str, max_results: int) -> list[dict[str, Any]]:
         return []
 
 
-def _run_qwen_responses_request(request_data: dict[str, Any]) -> dict[str, Any]:
-    headers = {
-        "Authorization": f"Bearer {_qwen_api_key()}",
-        "Content-Type": "application/json",
-    }
-    url = _qwen_responses_base_url().rstrip("/") + "/responses"
-    workspace_id = _qwen_workspace_id()
-    client = httpx.Client(
-        timeout=_qwen_search_timeout(),
-        headers={
-            "User-Agent": USER_AGENT,
-            "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
-        },
-        follow_redirects=True,
-    )
-    try:
-        response = client.post(
-            url,
-            headers=headers,
-            json=request_data,
-            params={"workspaceid": workspace_id} if workspace_id else None,
-        )
-        response.raise_for_status()
-        return response.json()
-    finally:
-        client.close()
-
-
 def _run_company_search_queries(
     queries: list[dict[str, Any]], max_results_per_query: int,
 ) -> list[dict[str, Any]]:
@@ -590,104 +470,6 @@ def _run_company_search_queries(
         "COMPANY_SEARCH_CACHE_TTL_SECONDS", COMPANY_SEARCH_CACHE_TTL_SECONDS, 300, 86400,
     )
     _cache_set(cache_key, grouped, ttl=ttl)
-    return grouped
-
-
-def _run_qwen_web_search_queries(queries: list[dict[str, Any]], max_results_per_query: int) -> list[dict[str, Any]]:
-    trimmed_queries = _trim_live_queries(queries)
-    cache_key = f"qwen:{json.dumps(trimmed_queries, ensure_ascii=False, sort_keys=True)}:{max_results_per_query}"
-    cached = _cache_get(cache_key)
-    if cached is not None:
-        return cached
-
-    brief_queries = []
-    for item in trimmed_queries:
-        brief_queries.append(
-            {
-                "query_id": _normalize_text(item.get("id")),
-                "intent": _normalize_text(item.get("intent")),
-                "query": _normalize_text(item.get("query")),
-                "live_query": _normalize_text(item.get("live_query") or item.get("query")),
-            }
-        )
-
-    prompt = (
-        "You are a web research assistant for dramatic writing.\n"
-        "Use web_search and web_extractor to collect high-signal sources for narrative generation.\n"
-        "Prefer: plot summaries, episode recaps, synopses, structure analyses, character arc discussions, dialogue craft articles, and reputable industry reports.\n"
-        "Avoid: forums, generic Q&A sites, piracy/streaming pages, cast-only pages, shopping pages, and social posts.\n"
-        f"For each query, return at most {max_results_per_query} results.\n"
-        "Return strict JSON only in this exact shape:\n"
-        '{"results":[{"query_id":"...","query":"...","items":[{"title":"...","url":"...","snippet":"...","content":"...","published_at":""}]}]}\n'
-        f"QUERIES={json.dumps(brief_queries, ensure_ascii=False)}"
-    )
-
-    request_variants = [
-        {
-            "model": _qwen_web_search_model(),
-            "input": prompt,
-            "tools": [{"type": "web_search"}, {"type": "web_extractor"}],
-            "enable_thinking": True,
-        },
-        {
-            "model": _qwen_web_search_model(),
-            "input": prompt,
-            "tools": [{"type": "web_search"}],
-            "enable_thinking": True,
-        },
-    ]
-
-    last_error: Exception | None = None
-    payload = None
-    for request_data in request_variants:
-        try:
-            payload = _run_qwen_responses_request(request_data)
-            break
-        except Exception as exc:
-            last_error = exc
-            continue
-    if payload is None:
-        raise last_error or RuntimeError("Qwen web search request failed")
-
-    output_text = _extract_response_output_text(payload)
-    parsed = _parse_json_loose(output_text)
-    if not isinstance(parsed, dict):
-        raise ValueError("Qwen web search did not return parseable JSON")
-
-    grouped = []
-    for group in parsed.get("results") or []:
-        if not isinstance(group, dict):
-            continue
-        items = []
-        for index, item in enumerate(group.get("items") or [], start=1):
-            if not isinstance(item, dict):
-                continue
-            url_value = _normalize_text(item.get("url"))
-            if not url_value or _is_blocked_domain(url_value):
-                continue
-            items.append(
-                {
-                    "title": _normalize_text(item.get("title")) or url_value,
-                    "url": url_value,
-                    "snippet": _compact_text(item.get("snippet") or item.get("content"), 220),
-                    "content": _compact_text(item.get("content") or item.get("snippet"), 900),
-                    "published_at": _normalize_text(item.get("published_at")),
-                    "rank": index,
-                    "query_id": _normalize_text(group.get("query_id")),
-                    "query": _normalize_text(group.get("query")),
-                    "source": _domain_of(url_value),
-                }
-            )
-            if len(items) >= max_results_per_query:
-                break
-        grouped.append(
-            {
-                "query_id": _normalize_text(group.get("query_id")),
-                "query": _normalize_text(group.get("query")),
-                "results": items,
-            }
-        )
-    _cache_set(cache_key, grouped)
     return grouped
 
 

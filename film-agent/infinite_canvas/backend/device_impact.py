@@ -8,7 +8,7 @@ from device_type_catalog import guides
 from device_context import analysis_context, describe_fields
 from device_targets import SPECS, catalog, validate_bindings, validate_updates, apply_updates, episode_scope, episode_number
 
-MODEL = 'qwen3.8-flash'
+MODEL = 'gpt-6-luna'
 
 
 def suggest(payload, device):

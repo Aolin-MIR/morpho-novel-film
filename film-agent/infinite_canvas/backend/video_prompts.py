@@ -68,7 +68,7 @@ def options(value, *, default_style='cinema'):
         raise ValueError('视频提示词选项无效。')
     result = {k: value.get(k, default) for k, default in {
         'adapter': 'wan', 'style': default_style, 'custom_style': '', 'aspect_ratio': '16:9',
-        'mode': 'image', 'duration': 6, 'model': 'qwen3.8-flash', 'scope': 'all', 'scene_ids': [],
+        'mode': 'image', 'duration': 6, 'model': 'gpt-6-luna', 'scope': 'all', 'scene_ids': [],
     }.items()}
     if result['adapter'] not in {a['id'] for a in ADAPTERS} or result['style'] not in {s['id'] for s in STYLES}:
         raise ValueError('请选择有效的视频模型体系和风格。')
@@ -76,8 +76,10 @@ def options(value, *, default_style='cinema'):
         raise ValueError('画幅、生成方式或镜头秒数无效。')
     if result['mode'] == 'references' and result['adapter'] != 'minimax':
         raise ValueError('多图参考需要使用 MiniMax H3。')
-    if result['model'] not in {'qwen3.8-flash', 'qwen3.8-max-0902'}:
-        raise ValueError('提示词仅使用已授权的 Qwen Flash 或 Max。')
+    if result['model'] in {'qwen3.8-flash', 'qwen3.8-max-0902'}:
+        result['model'] = 'gpt-6-luna'
+    if result['model'] != 'gpt-6-luna':
+        raise ValueError('视频提示词使用制作室配置的 Luna。')
     if not isinstance(result['custom_style'], str) or len(result['custom_style']) > 3000:
         raise ValueError('自定义风格最多 3000 字。')
     if result['style'] == 'custom' and 'aesthetic_genre' not in value and not result['custom_style'].strip():

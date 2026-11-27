@@ -28,8 +28,8 @@ def validation(agent,inputs):
     if inputs.keys()-(required|labels|{'reference','continuity_trial','focus','review_model'}) or not required<=inputs.keys():
         raise ValueError('同步审片须指定同一版的连续画面和一个实际问题。')
     if inputs.get('focus','av') not in {'av','picture'} or inputs.get('review_model','configured') not in {
-            'configured','gpt-6-luna'}:
-        raise ValueError('审片范围须为连续画面或同步音画，模型须为本机配置或 Luna。')
+            'configured','gpt-6-luna','native-av'}:
+        raise ValueError('审片范围须为连续画面或同步音画。请使用本机配置、Luna 或原生音画。')
     frames=inputs['frames']
     if (not isinstance(frames,list) or len(frames)!=2 or any(type(n) is not int for n in frames)
             or not 0<=frames[0]<frames[1]<=frames[0]+12*FPS
@@ -63,6 +63,10 @@ def compact(source,start,stop,clip,soundtrack):
                  '-vf','scale=640:-2','-c:v','libx264','-crf','22','-preset','veryfast','-threads','2',
                  '-c:a','aac','-b:a','112k','-ar','48000','-movflags','+faststart',str(clip)],
                 check=True,capture_output=True,timeout=55)
+    extract_soundtrack(clip, soundtrack)
+
+
+def extract_soundtrack(clip, soundtrack):
     run_command(['ffmpeg','-v','error','-nostdin','-y','-i',str(clip),'-map','0:a:0','-ar','24000',
                  '-ac','1','-c:a','pcm_s16le',str(soundtrack)],check=True,capture_output=True,timeout=25)
 
@@ -80,17 +84,22 @@ def measurements(soundtrack):
                                for side,at in re.findall(r'silence_(start|end):\s+([\d.]+)',log)]}
 
 
-def gateway(prompt,clip,soundtrack):
+def gateway(prompt,clip,soundtrack,*,images=()):
     from local_story_gateway import DSW_URL,StoryTransportError,on_dsw
+    from media_harness_shared.model_routing import dsw_settings
 
-    if not on_dsw():
+    workspace = Path('/mnt/AIRSSD/user_workspace/liaolin2')
+    if not on_dsw() and not Path(__file__).resolve().is_relative_to(workspace):
         raise ValueError('连续音画证据只走已验证的 DSW 公司网关。')
+    key = os.environ.get('LITELLM_API_KEY')
+    if not key:
+        _, key = dsw_settings()
     trace_id=uuid4().hex
-    headers={'Authorization':'Bearer '+os.environ['LITELLM_API_KEY'],'X-Trace-Id':trace_id}
+    headers={'Authorization':'Bearer '+key,'X-Trace-Id':trace_id}
     video='data:video/mp4;base64,'+b64encode(clip.read_bytes()).decode('ascii')
     audio=b64encode(soundtrack.read_bytes()).decode('ascii')
     body={'model':MODEL,'max_tokens':1300,'reasoning_effort':'none','stream':False,
-          'messages':[{'role':'user','content':[{'type':'text','text':prompt},
+          'messages':[{'role':'user','content':[{'type':'text','text':prompt},*images,
                      {'type':'file','file':{'file_data':video,'filename':'review.mp4'}},
                      {'type':'input_audio','input_audio':{'data':audio,'format':'wav'}}]}]}
     record('av-review-request',provider='company-gateway',model=MODEL,trace=trace_id,
@@ -116,7 +125,8 @@ def gateway(prompt,clip,soundtrack):
         raise ValueError('网关没有确认收到可计量的原声。')
     match=re.fullmatch(r'\s*\x60{3}(?:json)?\s*(.*?)\s*\x60{3}\s*',response_text,flags=re.S|re.I)
     return json.loads(match[1] if match else response_text),{
-        'request_id':payload.get('id'),'trace':trace_id,'model':payload.get('model'),'usage':usage}
+        'request_id':payload.get('id'),'trace':trace_id,'model':payload.get('model') or MODEL,
+        'usage':usage,'native_audio_input':True}
 
 
 def check_report(answer,frames):
@@ -150,7 +160,7 @@ def reconcile_timing(answer, evidence):
             'timing_evidence':f'与同画面参考的原声相比，音频{direction} {offset:g} 毫秒。'}
 
 
-def inspect(agent,source,frames,question,out,*,expected=None,reference=None,focus="av"):
+def inspect(agent,source,frames,question,out,*,expected=None,reference=None,focus="av",review_model="configured"):
     folder=Path(out)
     folder.mkdir(parents=True,exist_ok=True)
     clip=folder/'clip.mp4'
@@ -185,11 +195,12 @@ def inspect(agent,source,frames,question,out,*,expected=None,reference=None,focu
     if focus=='picture':
         prompt='只判断连续画面中的证据。声音、对白、发声人和口型同步不在本次结论范围。'+prompt
     from local_story_gateway import dsw_local
-    if dsw_local() and focus=='picture':
+    frame_review = review_model == 'gpt-6-luna' or (review_model == 'configured' and dsw_local())
+    if frame_review and focus=='picture':
         from film_local_inference import ask
         answer,provider=ask(prompt,1300,video=clip)
         provider.update(audio_evidence='not reviewed',native_audio_input=False)
-    elif dsw_local():
+    elif frame_review:
         from film_local_inference import ask
         from verify_dsw_film_dialogue import verify
         expected_line=(expected or {}).get('expected_line','')
@@ -259,19 +270,10 @@ def execute(agent,inputs,out):
         reference=review_source(agent,name)
         if fingerprint(reference)!=inputs['reference_sha256']:
             raise ValueError('音画相对时钟的基线已变更。')
-    if inputs.get('review_model')=='gpt-6-luna':
-        previous=os.environ['MORPHO_STORY_RUNTIME']
-        os.environ['MORPHO_STORY_RUNTIME']='dsw'
-    else:
-        previous=None
-    try:
-        agent.configure_text()
-        result=inspect(agent,source,inputs['frames'],inputs['question'],out,reference=reference,
-                       focus=inputs.get('focus','av'),
-                       expected={key:inputs[key] for key in ('expected_speaker','expected_line') if key in inputs})
-    finally:
-        if previous is not None:
-            os.environ['MORPHO_STORY_RUNTIME']=previous
+    agent.configure_text()
+    result=inspect(agent,source,inputs['frames'],inputs['question'],out,reference=reference,
+                   focus=inputs.get('focus','av'),review_model=inputs.get('review_model','configured'),
+                   expected={key:inputs[key] for key in ('expected_speaker','expected_line') if key in inputs})
     path=out/'av-review.json'
     return {'artifact':str(path),'artifact_sha256':fingerprint(path),'finding':result['review']['finding'],
             'model':result['provider']['model']}

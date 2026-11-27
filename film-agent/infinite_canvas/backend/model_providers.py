@@ -14,7 +14,8 @@ def model_config(provider, model=None):
 def prepare_request(credential,prompt,system,temperature,max_tokens,json_response,thinking,requested_model=None):
     provider=credential['provider']
     selected=credential.get('model')
-    if not selected and provider=='qwen':selected=requested_model
+    if provider == 'qwen':
+        raise ValueError('Qwen 文本请求须使用制作室共享 MCP 的 qwen_request。')
     service,model=model_config(provider,selected)
     mode=model['thinking'];pref=credential.get('thinking')
     enabled=(pref=='on') if pref in {'on','off'} else bool(thinking)
@@ -32,8 +33,6 @@ def prepare_request(credential,prompt,system,temperature,max_tokens,json_respons
         payload['max_completion_tokens']=payload.pop('max_tokens')
         if enabled:payload.pop('temperature',None)
     if mode=='type':payload['thinking']={'type':'enabled' if enabled else 'disabled'}
-    if provider in {'qwen','deepseek'} and enabled and model['id'].startswith('qwen'):
-        payload['thinking_budget']=1024
     if provider=='moonshot':payload['temperature']=1 if enabled else .6
     if json_response and not enabled:payload['response_format']={'type':'json_object'}
     if protocol=='anthropic':

@@ -57,7 +57,32 @@ def generate_text(prompt: str, *, system_prompt: str | None = None,
                   temperature: float = 0.7, max_tokens: int | None = 2000,
                   timeout: float = 120, model: str | None = None,
                   json_response: bool = False, enable_thinking: bool | None = None, _attempt: int = 0) -> str:
+    from local_story_gateway import on_dsw
+    from media_harness_shared.model_routing import LUNA, SOL
+
     credential = current_credential()
+    if on_dsw() or model in {LUNA, SOL} or (credential or {}).get('provider') == 'qwen':
+        primary = model if model in {LUNA, SOL} else LUNA
+        contract = '只返回完整 JSON 对象。' if json_response else '返回一个 JSON 对象，text 字段为完整正文。'
+        messages = []
+        if system_prompt:
+            messages.append({'role': 'system', 'content': system_prompt})
+        messages.append({'role': 'user', 'content': f'{prompt}\n\n{contract}'})
+        if on_dsw():
+            from media_harness_shared.model_routing import chat
+
+            answer = chat(primary, messages, max_tokens or 16000, timeout=timeout)
+        else:
+            from local_story_gateway import generate_json
+
+            request = '\n\n'.join(row['content'] for row in messages)
+            answer = generate_json(request, max_tokens or 16000, model=primary)
+        if json_response:
+            return json.dumps(answer, ensure_ascii=False)
+        text = answer.get('text')
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError('模型未返回有效正文，现有内容已保留。')
+        return text.strip()
     if not credential:
         raise RuntimeError('请先添加自己的模型 API Key；本站不会使用服务器密钥')
     endpoint,payload,headers,protocol=prepare_request(credential,prompt,system_prompt,temperature,max_tokens,json_response,enable_thinking,model)

@@ -36,7 +36,7 @@ def test_existing_mcp_lists_case_and_media_tools(root):
     by_name = {row["name"]: row for row in result["tools"]}
     assert set(by_name) == {
         "local_model_status", "film_segment_draft", "film_hold_advice",
-        "check_tts", "probe_audio", "search_audio_library", "audition_audio_library",
+        "check_tts", "probe_audio", "search_audio_library", "audition_audio_library", "qwen_request",
     }
     assert by_name["check_tts"]["inputSchema"]["required"] == ["workspace", "audio", "expected"]
     assert by_name["check_tts"]["inputSchema"]["properties"]["gpu"] == (

@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from flask import g, has_app_context
 from redis.exceptions import RedisError
@@ -17,7 +18,6 @@ from rq import get_current_job
 from generation_queue import get_generation_queue, get_redis_connection
 import requests
 
-from model_providers import CATALOG
 import video_providers as providers
 from video_prompts import AESTHETIC_DIRECTION
 from continuity_prompt_policy import LOCAL_RENDER_CONTINUITY
@@ -73,7 +73,7 @@ def enqueue(job, key, judge_key, *, resume=False, sound_workspace=''):
         use = '参考图' if job['config']['provider'] == 'rented_h3' else '视频和参考图'
         raise ValueError(f'请填写用于生成{use}的 MiniMax 密钥。')
     if not judge_key:
-        raise ValueError('请填写用于配音和审片的百炼密钥。')
+        raise ValueError('请填写用于配音、对白转写和音效的百炼密钥。')
     package = job['film_snapshot']
     validate_distinct_cut_plans([shot for scene in package['scenes'] for shot in scene['shots']])
     if any(scene.get('sound_effects') for scene in package['scenes']) and not sound_workspace:
@@ -191,11 +191,16 @@ def take_prompt(shot, assets):
 
 
 def judge(content, key):
+    verdict, _ = judge_with_receipt(content)
+    return verdict
+
+
+def judge_with_receipt(content, clip=None):
     # A subprocess deadline also bounds a response that keeps sending partial data.
     try:
         worker = subprocess.run(
             [sys.executable, '-c', 'from film_render import judge_worker; judge_worker()'],
-            input=json.dumps({'content': content, 'key': key}, ensure_ascii=False), encoding='utf-8',
+            input=json.dumps({'content': content, 'clip': str(clip.resolve()) if clip is not None else None}, ensure_ascii=False), encoding='utf-8',
             cwd=Path(__file__).resolve().parent, capture_output=True, check=True, timeout=JUDGE_TIMEOUT)
         result = json.loads(worker.stdout)
     except subprocess.TimeoutExpired as exc:
@@ -204,45 +209,48 @@ def judge(content, key):
         raise RuntimeError('审片进程异常结束，已停止制作。') from exc
     if 'error' in result:
         raise ValueError(result['error'])
-    return result['verdict']
+    return result['verdict'], result['provider']
 
 
 def judge_worker():
     request = json.load(sys.stdin)
     try:
-        result = {'verdict': request_judgment(request['content'], request['key'])}
-    except ValueError as exc:
+        clip = Path(request['clip']) if request.get('clip') else None
+        verdict, provider = request_judgment(request['content'], clip)
+        result = {'verdict': verdict, 'provider': provider}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         result = {'error': str(exc)}
     print(json.dumps(result, ensure_ascii=True))
 
 
-def request_judgment(content, key):
-    payload = {'model': 'qwen3.8-omni-flash', 'messages': [{'role': 'user', 'content': content}],
-               'modalities': ['text'], 'stream': True, 'reasoning_effort': 'none', 'max_tokens': 1400}
-    parts = []
-    stop = None
-    try:
-        with requests.post(CATALOG['qwen']['endpoint'], headers={'Authorization': 'Bearer ' + key},
-                           json=payload, timeout=(10, 65), stream=True, allow_redirects=False) as response:
-            if response.status_code != 200:
-                raise ValueError('百炼无法审片，请核对密钥及 Qwen Omni 调用权限。')
-            for line in response.iter_lines():
-                if not line.startswith(b'data: '):
-                    continue
-                data = line[6:]
-                if data == b'[DONE]':
-                    break
-                for choice in json.loads(data).get('choices', []):
-                    part = choice.get('delta', {}).get('content')
-                    if isinstance(part, str):
-                        parts.append(part)
-                    if choice.get('finish_reason'):
-                        stop = choice['finish_reason']
-        if stop != 'stop':
-            raise ValueError('审片服务未返回完整判断。')
-        return json.loads(''.join(parts).strip().removeprefix('```json').removesuffix('```').strip())
-    except (requests.RequestException, json.JSONDecodeError) as exc:
-        raise ValueError('审片服务连接中断或返回格式错误。') from exc
+def request_judgment(content, clip):
+    prompt = '\n'.join(part['text'] for part in content if part['type'] == 'text')
+    images = [part for part in content if part['type'] == 'image_url']
+    videos = [part['video_url']['url'] for part in content if part['type'] == 'video_url']
+    if clip is None and not videos:
+        from film_local_inference import ask
+
+        encoded = [part['image_url']['url'].split(',', 1)[1] for part in images]
+        return ask(prompt, 1400, images=encoded)
+    if len(videos) > 1 or (clip is not None and videos):
+        raise ValueError('原生音画检查一次接受一个实际片段。')
+    scripts = Path(__file__).resolve().parents[2] / 'scripts'
+    if str(scripts) not in sys.path:
+        sys.path.append(str(scripts))
+    from film_av_review import extract_soundtrack, gateway
+
+    prompt += ('\n同时提供从该视频提取的 WAV。WAV 和 MP4 是同一段原声。'
+               '依据这两项真实输入核对，不把 WAV 视为另一条声轨。')
+    with TemporaryDirectory(prefix='film-review-audio-') as scratch:
+        if clip is None:
+            mime, _, encoded = videos[0].partition(',')
+            if mime != 'data:video/mp4;base64' or not encoded:
+                raise ValueError('连续切点检查需要实际 MP4 片段。')
+            clip = Path(scratch) / 'review.mp4'
+            clip.write_bytes(base64.b64decode(encoded, validate=True))
+        audio = Path(scratch) / 'soundtrack.wav'
+        extract_soundtrack(clip, audio)
+        return gateway(prompt, clip, audio, images=images)
 
 
 def check_media(path, shot, package):
@@ -347,10 +355,7 @@ def review(path, shot, package, references, previous, judge_key):
         content.extend({'type': 'image_url', 'image_url': {'url': image}} for image in references)
         if previous:
             content.append({'type': 'image_url', 'image_url': {'url': previous}})
-        encoded = base64.b64encode(preview.read_bytes()).decode('ascii')
-        content.append({'type': 'video_url', 'video_url': {'url': 'data:video/mp4;base64,' + encoded,
-                                                          'fps': 12.0 if dialogue else 4.0}})
-        result = judge(content, judge_key)
+        result, review_provider = judge_with_receipt(content, preview)
     finally:
         preview.unlink(missing_ok=True)
 
@@ -382,7 +387,8 @@ def review(path, shot, package, references, previous, judge_key):
     failure_kind = (film_experience.FAILURE if result.get('failure_kind') == film_experience.FAILURE
                     and (not result['artifacts_ok'] or not result['continuity_ok']) else None)
     return {**{field: result[field] for field in (*flags, 'score', 'in_seconds', 'out_seconds')},
-            'method': 'omni', 'note': note, 'accepted': accepted, 'failure_kind': failure_kind,
+            'method': 'omni', 'review_provider': review_provider, 'note': note,
+            'accepted': accepted, 'failure_kind': failure_kind,
             **({'speech': speech} if speech else {})}
 
 

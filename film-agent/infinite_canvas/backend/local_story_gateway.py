@@ -112,6 +112,7 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL, repeated_prefix
         raise ValueError('未登记的电影制作模型。')
     if dsw_local():
         from film_local_inference import ask
+        from media_harness_shared.model_policy import ProviderFailure, timeout_guidance
 
         prefix = [repeated_prefix] if repeated_prefix else []
         if (experience := FILM_EXPERIENCE.get()) is not None:
@@ -120,7 +121,15 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL, repeated_prefix
         full_prompt = '\n'.join([*prefix,prompt])
         film_job_debug.save('model-request',{'model':model,'text':full_prompt,
                                               'max_tokens':max_tokens,'image_count':len(images)})
-        answer, proof = ask(full_prompt,max_tokens,images=images)
+        try:
+            answer, proof = ask(full_prompt,max_tokens,images=images,model=model)
+        except (OSError, ProviderFailure) as error:
+            if guidance := timeout_guidance(error):
+                failure = ({'status': error.status, 'body': error.body} if isinstance(error, ProviderFailure)
+                           else {'type': 'TimeoutError', 'message': str(error)})
+                film_job_debug.save('model-timeout-decision', {'model': model, 'guidance': guidance,
+                                                               'failure': failure})
+            raise
         film_job_debug.save('model-response',{**proof,'output':answer})
         return answer
     if not available():
