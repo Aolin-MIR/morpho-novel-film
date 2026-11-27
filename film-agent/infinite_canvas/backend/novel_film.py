@@ -2480,7 +2480,7 @@ def repair_foley_assets(result, shots, settings):
                 drop.add(row)
                 break
             if (asset=='omit' and clip.get('level')!='peak'
-                    and isinstance(reason,str) and len(reason.strip())>=8):
+                    and isinstance(reason,str) and reason.strip()):
                 drop.add(row)
                 break
             row_options=waiting.get(row,{})

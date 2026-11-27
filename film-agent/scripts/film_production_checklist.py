@@ -231,7 +231,7 @@ def run_brief(agent, db, row, inputs, out):
             continue
         unit=item.get('unit')
         if (isinstance(unit,str) and unit in candidates and unit not in decision
-                and all(isinstance(item.get(k),str) and 0<len(item[k].strip())<=450 for k in ('why','check'))):
+                and all(isinstance(item.get(k),str) and item[k].strip() for k in ('why','check'))):
             decision[unit]={'why':item['why'].strip(),'check':item['check'].strip()}
     if not decision:
         raise ValueError('制作顺序没有引用本版的真实镜头。')
@@ -339,7 +339,7 @@ def run_performance_repair(agent, db, row, inputs, out):
         if route=='restage' and spoken==shot['dialogue']:
             pass
         elif (route=='rewrite' and isinstance(spoken,str) and spoken.strip()!=shot['dialogue']
-              and 0<speech_units(spoken)<=min(speech_units(shot['dialogue']),int(shot['clip_seconds']*4.8))):
+              and 0<speech_units(spoken)<=int(shot['clip_seconds']*4.8)):
             spoken=spoken.strip()
         else:
             previous={'actual':'改拍应保留完整原句，改编需保留含义且长度适合本镜。','response':decision}

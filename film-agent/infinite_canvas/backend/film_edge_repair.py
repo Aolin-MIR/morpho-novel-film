@@ -24,7 +24,7 @@ def validate_action(action, source_frames):
     tool=action.get('tool') if isinstance(action,dict) else None
     if not isinstance(tool,str) or tool not in {'keep','trim','crop','hold'}:
         raise ValueError('返修必须使用已登记的非破坏性操作。')
-    if not isinstance(action.get('reason'), str) or not 0 < len(action['reason'].strip()) <= 400:
+    if not isinstance(action.get('reason'), str) or not action['reason'].strip():
         raise ValueError('返修须有可核对的原因。')
     if action['tool'] == 'hold':
         return None

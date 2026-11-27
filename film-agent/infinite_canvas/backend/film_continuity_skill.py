@@ -208,7 +208,7 @@ def revise(agent, db, project, identifier, request):
 
 def retire(agent, db, project, request):
     reason=request['reason']
-    if not isinstance(reason,str) or not 6 <= len(reason.strip()) <= 360:
+    if not isinstance(reason,str) or not reason.strip():
         raise ValueError('退步回执要说明这条规则如何导致具体问题。')
     evidence=av_evidence(agent,db,project,request['review'],'contradicted')
     with db:

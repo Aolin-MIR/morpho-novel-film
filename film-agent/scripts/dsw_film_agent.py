@@ -1450,7 +1450,7 @@ def tune_review_tool(db, identifiers):
         proposed = decision.get('method')
         reason = decision.get('reason')
         if (proposed not in {sampling.BASELINE, sampling.CANDIDATE}
-                or not isinstance(reason, str) or not 0 < len(reason.strip()) <= 600):
+                or not isinstance(reason, str) or not reason.strip()):
             raise ValueError('没有得到可执行的抽帧工具修改。')
         results = []
         if proposed == sampling.CANDIDATE:

@@ -150,7 +150,7 @@ def review_route(agent, project, spec, report, source, out):
             4600,images=pictures)
     if (assessment.get('choice') not in {'Redesign','Escalate','unconfirmed'} or type(assessment.get('frame')) is not int
             or assessment['frame'] not in points or any(not isinstance(assessment.get(k),str)
-            or not 0<len(assessment[k].strip())<=500 for k in ('visible','uncertain','misread','reason','next'))):
+            or not assessment[k].strip() for k in ('visible','uncertain','misread','reason','next'))):
         raise ValueError('退件判断须绑定实际所见和仍待核的证据。')
     selected=assessment['choice']
     changed=assessment.get('new_fact')
@@ -298,7 +298,7 @@ def run(agent,db,job,spec,out):
 def confirm(agent,db,identifier,request):
     row=db.execute("SELECT * FROM jobs WHERE id=? AND kind='route-rejection' AND state='completed'",(identifier,)).fetchone()
     if row is None or set(request)!={'accept','reason'} or type(request['accept']) is not bool or not isinstance(
-            request['reason'],str) or not 0<len(request['reason'].strip())<=500:
+            request['reason'],str) or not request['reason'].strip():
         raise ValueError('须明确接受或拒绝此导演决定，并说明理由。')
     result=json.loads(row['result'])
     report=agent.personal_file(result['artifact'])

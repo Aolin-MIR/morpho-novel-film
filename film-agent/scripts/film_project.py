@@ -743,7 +743,8 @@ def bind_shot_reframe(agent,db,project,inputs):
 
 def speaker_reframe_patch(proposal,shot,assets):
     if not isinstance(proposal,dict) or not all(isinstance(proposal.get(key),str)
-            and 0<len(proposal[key].strip())<=900 for key in (*SPEAKER_PATCH,'reason')):
+            and proposal[key].strip() and (key=='reason' or len(proposal[key].strip())<=900)
+            for key in (*SPEAKER_PATCH,'reason')):
         raise ValueError('说话者修订须给完整的可拍动作、开结镜及接点。')
     known={asset['id']:asset for asset in assets}
     casting=proposal.get('performer_id')
