@@ -18,7 +18,7 @@ if DSW_WORKSPACE.is_dir():
     sys.path.append(str(DSW_WORKSPACE))
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
-from media_harness_shared import mcp_media, qwen_mcp
+from media_harness_shared import mcp_media, qwen_mcp, trend_research
 
 MODEL = 'Qwen/Qwen3.8-27B-FP8'
 DRAFT = 'incoai/Qwen3.8-27B-DFlash2'
@@ -71,7 +71,7 @@ MEDIA_TOOLS = {
     'audition_audio_library': shared_tool('audition_audio_library', mcp_media.AUDITION_DESCRIPTION,
                                           mcp_media.AUDITION_SCHEMA, needs_workspace=True),
 }
-TOOLS = {**LOCAL_TOOLS, **MEDIA_TOOLS, **qwen_mcp.TOOLS}
+TOOLS = {**LOCAL_TOOLS, **MEDIA_TOOLS, **qwen_mcp.TOOLS, **trend_research.TOOLS}
 
 
 class ToolUnavailable(Exception):
@@ -258,7 +258,7 @@ def complete(system, inputs, *, timeout=RESPONSE_TIMEOUT):
 
 def validate_arguments(name, arguments):
     schema = TOOLS[name]['inputSchema']
-    if name in MEDIA_TOOLS or name in qwen_mcp.TOOLS:
+    if name in MEDIA_TOOLS or name in qwen_mcp.TOOLS or name in trend_research.TOOLS:
         return mcp_media.validate_arguments(schema, arguments)
     properties = schema['properties']
     if (not isinstance(arguments, dict) or not set(schema['required']).issubset(arguments)
@@ -311,6 +311,8 @@ def call(root, name, arguments):
     arguments = validate_arguments(name, arguments)
     if name in qwen_mcp.TOOLS:
         return qwen_mcp.call(name, arguments)
+    if name in trend_research.TOOLS:
+        return trend_research.call(name, arguments)
     if name in MEDIA_TOOLS:
         return call_shared_media(root, name, arguments)
     if name == 'local_model_status':
