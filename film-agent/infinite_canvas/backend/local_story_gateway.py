@@ -10,6 +10,7 @@ import httpx
 
 from film_experience import CURRENT as FILM_EXPERIENCE
 import film_job_debug
+from film_model_requests import StoryModelTimeout, model_request_sha256, raise_model_timeout
 
 URL = 'https://aimemodeldev.myhexin.com/litellm/v1/chat/completions'
 DSW_URL = 'https://internal-idc-equ.ainvest.com/ind/iwc-aime-model/litellm/v1/chat/completions'
@@ -34,36 +35,6 @@ class StoryTransportError(RuntimeError):
     def __init__(self, trace_id):
         super().__init__('本机文本网关连接中断，未收到完整结果。')
         self.trace_id = trace_id
-
-
-class StoryModelTimeout(RuntimeError):
-    def __init__(self, receipt):
-        super().__init__('模型请求超时，等待 Agent 核对原回执并选择续跑方式。')
-        self.receipt = receipt
-        self.trace_id = receipt['trace_id']
-
-
-def model_request_sha256(model, messages, max_tokens):
-    value = json.dumps([model,messages,max_tokens], ensure_ascii=False, sort_keys=True, separators=(',',':'))
-    return sha256(value.encode()).hexdigest()
-
-
-def raise_model_timeout(error, trace_id, model, request_sha256, *, qwen_supported=False):
-    from media_harness_shared.model_policy import failure_receipt, timeout_guidance
-
-    guidance = timeout_guidance(error)
-    if guidance is None:
-        return
-    decision = dict(guidance)
-    if not qwen_supported:
-        decision.update(actions=['check_original_receipt','continue_original_model'],
-                        instruction='核对原回执和实际媒体。若需重试，沿原模型和输入继续。')
-        decision.pop('tool',None)
-    failure = getattr(error,'failure_receipt',None) or failure_receipt(error,trace_id)
-    receipt = {'signal':'request_timeout','model':model,'trace_id':trace_id,'failure':failure,
-               'request_sha256':request_sha256,'guidance':decision,'qwen_supported':qwen_supported}
-    film_job_debug.save('model-timeout-decision',receipt)
-    raise StoryModelTimeout(receipt) from error
 
 
 class StoryPolicyBlocked(RuntimeError):

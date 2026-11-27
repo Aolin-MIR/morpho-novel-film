@@ -63,8 +63,7 @@ def ask(prompt, max_tokens, *, images=(), video=None, model=None):
         messages.append({'role':'user','content':[{'type':'text','text':prompt},*picture_blocks(images)]})
     else:
         messages.append({'role':'user','content':prompt})
-    from film_job_debug import run_model_request
-    from local_story_gateway import model_request_sha256, raise_model_timeout
+    from film_model_requests import model_request_sha256, raise_model_timeout, run_model_request
     from media_harness_shared.qwen_mcp import qwen_request
 
     budget=max(1400,max_tokens+1000)

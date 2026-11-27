@@ -200,3 +200,22 @@ def test_legacy_stream_timeout_never_silently_resends(monkeypatch):
         gateway.generate_json('原提示。',500)
     assert attempts == [caught.value.trace_id]
     assert caught.value.receipt['failure']['type'] == 'TimeoutError'
+
+
+def test_started_job_can_finish_while_lazy_inference_import_uses_new_release(monkeypatch):
+    from film_job_debug import ACTIVE
+
+    old_trace = object()
+    seen = []
+
+    def primary(model, messages, max_tokens, *, on_route):
+        seen.append(model)
+        return {'valid': True}
+
+    monkeypatch.setattr(model_routing,'chat',primary)
+    token = ACTIVE.set(old_trace)
+    try:
+        answer,_ = film_local_inference.ask('核对参考图。',1000,images=[b64encode(b'jpeg').decode()])
+    finally:
+        ACTIVE.reset(token)
+    assert answer == {'valid': True} and seen == [model_routing.LUNA]
