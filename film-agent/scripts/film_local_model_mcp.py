@@ -346,15 +346,12 @@ def rpc(root, message):
         except ToolUnavailable as exc:
             output = exc.result
         except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
-            from media_harness_shared.model_policy import timeout_guidance
+            from media_harness_shared.model_policy import failure_receipt, timeout_guidance
 
             output = {'status': 'error', 'reason': str(exc)}
             if guidance := timeout_guidance(exc):
                 output['decision_guidance'] = guidance
-                if hasattr(exc, 'status'):
-                    output['failure'] = {'status': exc.status, 'body': exc.body}
-                else:
-                    output['failure'] = {'type': 'TimeoutError', 'message': str(exc)}
+                output['failure'] = getattr(exc, 'failure_receipt', None) or failure_receipt(exc)
         result = {'content': [{'type': 'text', 'text': json_text(output)}], 'structuredContent': output,
                   'isError': output.get('status') in {'error', 'unavailable'} and name != 'local_model_status'}
     elif method == 'ping':

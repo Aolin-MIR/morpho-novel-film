@@ -1,5 +1,6 @@
 """Exercise model selection through the normal film tools without model costs."""
 from base64 import b64encode
+import json
 from pathlib import Path
 import sys
 
@@ -51,7 +52,9 @@ def test_film_mcp_timeout_preserves_original_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(model_routing, 'chat', fail)
     output = call(tmp_path, 'film_segment_draft', {'brief': '已确认范围', 'approved_material': '一把雨伞。'})
     assert output['isError']
-    assert output['structuredContent']['failure'] == {'status': 504, 'body': timeout.body}
+    failure = output['structuredContent']['failure']
+    assert failure['status'] == 504
+    assert json.loads(failure['body']) == timeout.body
     assert output['structuredContent']['decision_guidance']['auto_dispatch'] is False
 
 
