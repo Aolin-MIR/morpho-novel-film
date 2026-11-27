@@ -92,8 +92,22 @@ def screening_list(archive=False):
         rows = [document(path) for path in files]
     else:
         selection = current_editions(directory)
-        rows = [rec for item in reversed(selection) if (rec:=published_edition(item['slug'], selection))]
-    return [{key: r[key] for key in ('slug','book','title','edition','summary','duration')} for r in rows]
+        rows = []
+        for item in reversed(selection):
+            try:
+                record = published_edition(item['slug'], selection)
+            except OSError as error:
+                import errno
+                if error.errno != errno.ENOTCONN:
+                    raise
+                record = archived_edition(item['slug'])
+                if record and record.get('sha256') == item['sha256'] and record.get('slug') == item['slug']:
+                    rows.append(dict(record, availability='storage_offline'))
+                continue
+            if record:
+                rows.append(record)
+    return [{key:r[key] for key in ('slug','book','title','edition','summary','duration','availability') if key in r}
+            for r in rows]
 
 
 def film_page(record, collection):
