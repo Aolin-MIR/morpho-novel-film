@@ -82,3 +82,19 @@ def test_safety_gate_preserves_modality(monkeypatch):
     assert result == {'allowed': True}
     assert receipt['reason'] == 'safety_gate'
     assert len(gates) == 1
+
+
+def test_dsw_content_rejection_remains_isolated(monkeypatch):
+    import pytest
+    from local_story_gateway import StoryPolicyBlocked, generate_json
+
+    def failure(model, messages, max_tokens, *, on_route):
+        on_route({'event': 'failed', 'model': model, 'trace_id': 'upstream-request'})
+        raise model_policy.ProviderFailure(400, '{"error":{"code":"content_filter"}}')
+
+    monkeypatch.setenv('MORPHO_STORY_RUNTIME', 'dsw-local')
+    monkeypatch.setattr(model_routing, 'chat', failure)
+    with pytest.raises(StoryPolicyBlocked) as error:
+        generate_json('保留该已拒绝的请求', 1000)
+    assert error.value.trace_id == 'upstream-request'
+    assert error.value.signal == 'content_filter'

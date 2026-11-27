@@ -37,7 +37,7 @@ def picture_blocks(encoded):
 
 def ask(prompt, max_tokens, *, images=(), video=None, model=None):
     """Use Luna for production decisions and preserve actual ordered frame evidence."""
-    from media_harness_shared.model_policy import model_for
+    from media_harness_shared.model_policy import ProviderFailure, model_for
     from media_harness_shared.model_routing import chat
 
     model = model or model_for("production")
@@ -64,7 +64,11 @@ def ask(prompt, max_tokens, *, images=(), video=None, model=None):
     else:
         messages.append({'role':'user','content':prompt})
     route = {'model': model, 'primary_model': model}
-    answer = chat(model, messages, max(1400, max_tokens + 1000), on_route=route.update)
+    try:
+        answer = chat(model, messages, max(1400, max_tokens + 1000), on_route=route.update)
+    except (OSError, ProviderFailure) as error:
+        error.trace_id = route.get('trace_id')
+        raise
     return answer, {**route, 'input': 'sampled-video-frames' if video is not None else 'images' if images else 'text'}
 
 

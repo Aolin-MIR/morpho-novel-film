@@ -124,11 +124,23 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL, repeated_prefix
         try:
             answer, proof = ask(full_prompt,max_tokens,images=images,model=model)
         except (OSError, ProviderFailure) as error:
+            trace_id = getattr(error, 'trace_id', None)
+            if isinstance(error, ProviderFailure):
+                body = error.body
+                if isinstance(body, str):
+                    try:
+                        body = json.loads(body)
+                    except ValueError:
+                        body = {}
+                signal = policy_signal(body.get('error', body)) if isinstance(body, dict) else None
+                if signal:
+                    film_job_debug.save('model-content-hold', {'trace_id': trace_id, 'signal': signal})
+                    raise StoryPolicyBlocked(trace_id, signal) from error
             if guidance := timeout_guidance(error):
                 failure = ({'status': error.status, 'body': error.body} if isinstance(error, ProviderFailure)
                            else {'type': 'TimeoutError', 'message': str(error)})
-                film_job_debug.save('model-timeout-decision', {'model': model, 'guidance': guidance,
-                                                               'failure': failure})
+                film_job_debug.save('model-timeout-decision', {'model': model, 'trace_id': trace_id,
+                                                               'guidance': guidance, 'failure': failure})
             raise
         film_job_debug.save('model-response',{**proof,'output':answer})
         return answer

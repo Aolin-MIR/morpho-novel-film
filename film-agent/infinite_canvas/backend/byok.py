@@ -73,10 +73,10 @@ def generate_text(prompt: str, *, system_prompt: str | None = None,
 
             answer = chat(primary, messages, max_tokens or 16000, timeout=timeout)
         else:
-            from local_story_gateway import generate_json
+            from local_story_gateway import SOL_MODEL, generate_json
 
             request = '\n\n'.join(row['content'] for row in messages)
-            answer = generate_json(request, max_tokens or 16000, model=primary)
+            answer = generate_json(request, max_tokens or 16000, model=SOL_MODEL if primary == SOL else LUNA)
         if json_response:
             return json.dumps(answer, ensure_ascii=False)
         text = answer.get('text')
