@@ -36,6 +36,36 @@ class StoryTransportError(RuntimeError):
         self.trace_id = trace_id
 
 
+class StoryModelTimeout(RuntimeError):
+    def __init__(self, receipt):
+        super().__init__('模型请求超时，等待 Agent 核对原回执并选择续跑方式。')
+        self.receipt = receipt
+        self.trace_id = receipt['trace_id']
+
+
+def model_request_sha256(model, messages, max_tokens):
+    value = json.dumps([model,messages,max_tokens], ensure_ascii=False, sort_keys=True, separators=(',',':'))
+    return sha256(value.encode()).hexdigest()
+
+
+def raise_model_timeout(error, trace_id, model, request_sha256, *, qwen_supported=False):
+    from media_harness_shared.model_policy import failure_receipt, timeout_guidance
+
+    guidance = timeout_guidance(error)
+    if guidance is None:
+        return
+    decision = dict(guidance)
+    if not qwen_supported:
+        decision.update(actions=['check_original_receipt','continue_original_model'],
+                        instruction='核对原回执和实际媒体。若需重试，沿原模型和输入继续。')
+        decision.pop('tool',None)
+    failure = getattr(error,'failure_receipt',None) or failure_receipt(error,trace_id)
+    receipt = {'signal':'request_timeout','model':model,'trace_id':trace_id,'failure':failure,
+               'request_sha256':request_sha256,'guidance':decision,'qwen_supported':qwen_supported}
+    film_job_debug.save('model-timeout-decision',receipt)
+    raise StoryModelTimeout(receipt) from error
+
+
 class StoryPolicyBlocked(RuntimeError):
     def __init__(self, trace_id, signal):
         super().__init__('内容审核拦截，需确认后续呈现方式。')
@@ -112,7 +142,7 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL, repeated_prefix
         raise ValueError('未登记的电影制作模型。')
     if dsw_local():
         from film_local_inference import ask
-        from media_harness_shared.model_policy import ProviderFailure, failure_receipt, timeout_guidance
+        from media_harness_shared.model_policy import ProviderFailure
 
         prefix = [repeated_prefix] if repeated_prefix else []
         if (experience := FILM_EXPERIENCE.get()) is not None:
@@ -136,10 +166,6 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL, repeated_prefix
                 if signal:
                     film_job_debug.save('model-content-hold', {'trace_id': trace_id, 'signal': signal})
                     raise StoryPolicyBlocked(trace_id, signal) from error
-            if guidance := timeout_guidance(error):
-                failure = getattr(error, 'failure_receipt', None) or failure_receipt(error, trace_id)
-                film_job_debug.save('model-timeout-decision', {'model': model, 'trace_id': trace_id,
-                                                               'guidance': guidance, 'failure': failure})
             raise
         film_job_debug.save('model-response',{**proof,'output':answer})
         return answer
@@ -185,17 +211,26 @@ def generate_json(prompt, max_tokens, *, images=(), model=MODEL, repeated_prefix
             settings=json.dumps([model,cache_scope,messages[:-1]],ensure_ascii=False,sort_keys=True)
             payload['prompt_cache_key']='morpho-'+sha256(settings.encode()).hexdigest()[:40]
     attempts = 1 if model == SOL_MODEL else 2
-    for attempt in range(attempts):
-        trace_id = str(uuid.uuid4())
-        try:
-            result=_stream_json(payload,key,trace_id)
-            film_job_debug.save('model-response',{'model':model,'trace':trace_id,'output':result})
-            return result
-        except (InterruptedStream, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
-            film_job_debug.record('transport-interrupted',trace=trace_id,error_type=type(exc).__name__)
-            LOGGER.warning('Novel text stream interrupted: trace=%s type=%s', trace_id, type(exc).__name__)
-            if attempt + 1 == attempts:
-                raise StoryTransportError(trace_id) from exc
+    request_hash = model_request_sha256(model,messages,max_tokens)
+
+    def request():
+        for attempt in range(attempts):
+            trace_id = str(uuid.uuid4())
+            try:
+                result=_stream_json(payload,key,trace_id)
+                return result,{'model':model,'trace':trace_id}
+            except httpx.TimeoutException as exc:
+                raise_model_timeout(exc,trace_id,model,request_hash)
+                raise
+            except (InterruptedStream, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+                film_job_debug.record('transport-interrupted',trace=trace_id,error_type=type(exc).__name__)
+                LOGGER.warning('Novel text stream interrupted: trace=%s type=%s', trace_id, type(exc).__name__)
+                if attempt + 1 == attempts:
+                    raise StoryTransportError(trace_id) from exc
+
+    answer,proof=film_job_debug.run_model_request(request_hash,request)
+    film_job_debug.save('model-response',{**proof,'output':answer})
+    return answer
 
 
 def _stream_json(payload, key, trace_id):
@@ -209,6 +244,11 @@ def _stream_json(payload, key, trace_id):
                 {'source': '影视制作Agent'}, ensure_ascii=False).encode('utf-8')
         with CLIENT.stream('POST', url, json=payload, headers=headers) as response:
             if response.status_code in RETRYABLE_HTTP_STATUS:
+                from media_harness_shared.model_policy import ProviderFailure
+
+                failure = ProviderFailure(response.status_code,response.read()[:4096].decode(errors='replace'))
+                request_hash = model_request_sha256(payload['model'],payload['messages'],payload['max_tokens'])
+                raise_model_timeout(failure,trace_id,payload['model'],request_hash)
                 raise InterruptedStream(f'HTTP {response.status_code}')
             if response.status_code != 200:
                 if response.status_code in {400, 403, 422}:
@@ -244,6 +284,12 @@ def _stream_json(payload, key, trace_id):
                     if signal:
                         raise StoryPolicyBlocked(trace_id, signal)
                     status = error.get('code') if isinstance(error, dict) else None
+                    if str(status).isdecimal() and int(status) in RETRYABLE_HTTP_STATUS:
+                        from media_harness_shared.model_policy import ProviderFailure
+
+                        failure = ProviderFailure(int(status),{'error':error})
+                        request_hash = model_request_sha256(payload['model'],payload['messages'],payload['max_tokens'])
+                        raise_model_timeout(failure,trace_id,payload['model'],request_hash)
                     if status is None or (str(status).isdecimal() and int(status) in RETRYABLE_HTTP_STATUS):
                         raise InterruptedStream('stream error')
                     raise RuntimeError('本机文本网关未能生成完整分镜，请核对接口权限和模型用量。')

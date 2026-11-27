@@ -85,7 +85,9 @@ def measurements(soundtrack):
 
 
 def gateway(prompt,clip,soundtrack,*,images=()):
-    from local_story_gateway import DSW_URL,StoryTransportError,on_dsw
+    from film_job_debug import run_model_request
+    from local_story_gateway import DSW_URL, model_request_sha256, on_dsw, raise_model_timeout, StoryTransportError
+    from media_harness_shared.model_policy import ProviderFailure
     from media_harness_shared.model_routing import dsw_settings
 
     workspace = Path('/mnt/AIRSSD/user_workspace/liaolin2')
@@ -102,31 +104,39 @@ def gateway(prompt,clip,soundtrack,*,images=()):
           'messages':[{'role':'user','content':[{'type':'text','text':prompt},*images,
                      {'type':'file','file':{'file_data':video,'filename':'review.mp4'}},
                      {'type':'input_audio','input_audio':{'data':audio,'format':'wav'}}]}]}
-    record('av-review-request',provider='company-gateway',model=MODEL,trace=trace_id,
-           video=fingerprint(clip),audio=fingerprint(soundtrack),prompt=prompt)
-    try:
-        with httpx.Client(timeout=httpx.Timeout(70,connect=8),trust_env=False,follow_redirects=False) as client:
-            response=client.post(DSW_URL,json=body,headers=headers)
-    except httpx.TransportError as exc:
-        record('av-review-transport',trace=trace_id,error_type=type(exc).__name__)
-        raise StoryTransportError(trace_id) from exc
-    payload=response.json()
-    if not response.is_success:
-        error=payload.get('error',{})
-        record('av-review-rejected',trace=trace_id,status=response.status_code,
-               error_type=error.get('type'),message=str(error.get('message',''))[:300])
-        raise RuntimeError(f'连续音画证据请求未完成。追踪号 {trace_id}')
-    response_text=payload['choices'][0]['message']['content']
-    usage=payload.get('usage') or {}
-    record('av-review-response',trace=trace_id,model=payload.get('model'),usage=usage,response=response_text)
-    if not isinstance(response_text,str):
-        raise ValueError('音画工具没有返回观察。')
-    if int((usage.get('prompt_tokens_details') or {}).get('audio_tokens') or 0)<=0:
-        raise ValueError('网关没有确认收到可计量的原声。')
-    match=re.fullmatch(r'\s*\x60{3}(?:json)?\s*(.*?)\s*\x60{3}\s*',response_text,flags=re.S|re.I)
-    return json.loads(match[1] if match else response_text),{
-        'request_id':payload.get('id'),'trace':trace_id,'model':payload.get('model') or MODEL,
-        'usage':usage,'native_audio_input':True}
+    request_hash=model_request_sha256(MODEL,body['messages'],body['max_tokens'])
+
+    def request():
+        record('av-review-request',provider='company-gateway',model=MODEL,trace=trace_id,
+               video=fingerprint(clip),audio=fingerprint(soundtrack),prompt=prompt)
+        try:
+            with httpx.Client(timeout=httpx.Timeout(70,connect=8),trust_env=False,follow_redirects=False) as client:
+                response=client.post(DSW_URL,json=body,headers=headers)
+        except httpx.TransportError as exc:
+            record('av-review-transport',trace=trace_id,error_type=type(exc).__name__)
+            raise_model_timeout(exc,trace_id,MODEL,request_hash)
+            raise StoryTransportError(trace_id) from exc
+        if not response.is_success:
+            failure=ProviderFailure(response.status_code,response.text[:4096])
+            raise_model_timeout(failure,trace_id,MODEL,request_hash)
+            detail=response.json()
+            error=detail.get('error',{})
+            record('av-review-rejected',trace=trace_id,status=response.status_code,
+                   error_type=error.get('type'),message=str(error.get('message',''))[:300])
+            raise RuntimeError(f'连续音画证据请求未完成。追踪号 {trace_id}')
+        payload=response.json()
+        response_text=payload['choices'][0]['message']['content']
+        usage=payload.get('usage') or {}
+        record('av-review-response',trace=trace_id,model=payload.get('model'),usage=usage,response=response_text)
+        if not isinstance(response_text,str):
+            raise ValueError('音画工具没有返回观察。')
+        if int((usage.get('prompt_tokens_details') or {}).get('audio_tokens') or 0)<=0:
+            raise ValueError('网关没有确认收到可计量的原声。')
+        match=re.fullmatch(r'\s*\x60{3}(?:json)?\s*(.*?)\s*\x60{3}\s*',response_text,flags=re.S|re.I)
+        return json.loads(match[1] if match else response_text),{
+            'request_id':payload.get('id'),'trace':trace_id,'model':payload.get('model') or MODEL,
+            'usage':usage,'native_audio_input':True}
+    return run_model_request(request_hash,request)
 
 
 def check_report(answer,frames):

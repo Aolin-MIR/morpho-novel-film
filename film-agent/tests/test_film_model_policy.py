@@ -101,3 +101,102 @@ def test_dsw_content_rejection_remains_isolated(monkeypatch):
         generate_json('保留该已拒绝的请求', 1000)
     assert error.value.trace_id == 'upstream-request'
     assert error.value.signal == 'content_filter'
+
+
+def test_timed_out_step_uses_approved_qwen_output_in_same_job(tmp_path, monkeypatch):
+    import sqlite3
+
+    import pytest
+    import dsw_film_agent as agent
+    from film_job_debug import capture
+    from local_story_gateway import StoryModelTimeout, generate_json
+
+    prompt = '返回 JSON {"plan":"镜号一"}。'
+    original = 'c' * 24
+    approval = {'action': 'choose_qwen', 'trace_id': 'original-trace', 'decision': '上游结束，改用共享的文本模型。'}
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.executescript(agent.DB_SCHEMA)
+    with db:
+        db.execute("INSERT INTO jobs(id,project,kind,lane,state,inputs,dependencies,updated_at) "
+                   "VALUES(?,'sample','story-plan','planning','running','{}','[]','t')",(original,))
+    monkeypatch.setenv('MORPHO_STORY_RUNTIME','dsw-local')
+    primaries, choices = [], []
+
+    def primary(model, messages, max_tokens, *, on_route):
+        held = messages[-1]['content'] == prompt
+        primaries.append(held)
+        if held:
+            on_route({'event':'failed','trace_id':'original-trace'})
+            raise model_policy.ProviderFailure(504,{'error':{'code':'upstream_timeout'}})
+        return {'plan':'other'}
+
+    def qwen(messages, max_tokens, **kwargs):
+        choices.append((messages,kwargs))
+        kwargs['on_route']({'event':'completed','model':model_routing.QWEN,'trace_id':'qwen-trace'})
+        return {'plan':'镜号一'}
+
+    monkeypatch.setattr(model_routing,'chat',primary)
+    monkeypatch.setattr(qwen_mcp,'qwen_request',qwen)
+    with capture(tmp_path):
+        with pytest.raises(StoryModelTimeout) as caught:
+            generate_json(prompt,1000)
+    row=db.execute('SELECT * FROM jobs').fetchone()
+    agent.record_model_timeout(db,row,tmp_path,caught.value)
+    assert agent.claim(db,'planning') is None
+    assert db.execute('SELECT count(*) FROM story_transport_retry').fetchone()[0] == 0
+    assert not choices and primaries == [True]
+    with pytest.raises(ValueError):
+        agent.resume_model_timeout(db,original,{**approval,'trace_id':'different-trace'})
+    assert agent.resume_model_timeout(db,original,approval)['job_id'] == original
+    row=agent.claim(db,'planning')
+    assert row['id'] == original
+    retry=json.loads(row['result'])['model_retry']
+    with capture(tmp_path,model_retry=retry) as trace:
+        assert generate_json('另外一个请求。',1000) == {'plan':'other'}
+        assert not trace.model_retry_consumed and not choices
+        assert generate_json(prompt,1000) == {'plan':'镜号一'}
+        assert trace.model_retry_consumed
+    assert choices[0][0][-1]['content'] == prompt
+    assert choices[0][1]['failure']['trace_id'] == 'original-trace'
+    assert choices[0][1]['decision'] == approval['decision']
+    assert primaries == [True,False]
+    with capture(tmp_path,model_retry=retry):
+        assert generate_json(prompt,1000) == {'plan':'镜号一'}
+    assert len(choices) == 1
+
+
+def test_visual_timeout_retains_original_model_only(tmp_path, monkeypatch):
+    import pytest
+    from local_story_gateway import StoryModelTimeout
+
+    def primary(model, messages, max_tokens, *, on_route):
+        on_route({'event':'failed','trace_id':'visual-timeout'})
+        raise TimeoutError('read timed out')
+
+    monkeypatch.setattr(model_routing,'chat',primary)
+    with pytest.raises(StoryModelTimeout) as caught:
+        film_local_inference.ask('核对视觉证据。',1000,images=[b64encode(b'jpeg').decode()])
+    assert caught.value.receipt['qwen_supported'] is False
+    assert caught.value.receipt['guidance']['actions'] == ['check_original_receipt','continue_original_model']
+
+
+def test_legacy_stream_timeout_never_silently_resends(monkeypatch):
+    import httpx
+    import pytest
+    import local_story_gateway as gateway
+
+    attempts = []
+
+    def expire(payload, key, trace_id):
+        attempts.append(trace_id)
+        raise httpx.ReadTimeout('The streaming reply did not finish.')
+
+    monkeypatch.setenv('MORPHO_STORY_RUNTIME','dsw')
+    monkeypatch.setenv('LITELLM_API_KEY','synthetic-credential')
+    monkeypatch.setenv('MORPHO_LOCAL_STORY_GATEWAY','1')
+    monkeypatch.setattr(gateway,'_stream_json',expire)
+    with pytest.raises(gateway.StoryModelTimeout) as caught:
+        gateway.generate_json('原提示。',500)
+    assert attempts == [caught.value.trace_id]
+    assert caught.value.receipt['failure']['type'] == 'TimeoutError'

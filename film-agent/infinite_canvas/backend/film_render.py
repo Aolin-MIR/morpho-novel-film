@@ -207,17 +207,25 @@ def judge_with_receipt(content, clip=None):
         raise TimeoutError('审片超过 90 秒，已停止等待。已下载素材保留，可恢复审片。') from exc
     except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
         raise RuntimeError('审片进程异常结束，已停止制作。') from exc
+    if 'model_timeout' in result:
+        from local_story_gateway import StoryModelTimeout
+
+        raise StoryModelTimeout(result['model_timeout'])
     if 'error' in result:
         raise ValueError(result['error'])
     return result['verdict'], result['provider']
 
 
 def judge_worker():
+    from local_story_gateway import StoryModelTimeout
+
     request = json.load(sys.stdin)
     try:
         clip = Path(request['clip']) if request.get('clip') else None
         verdict, provider = request_judgment(request['content'], clip)
         result = {'verdict': verdict, 'provider': provider}
+    except StoryModelTimeout as exc:
+        result = {'model_timeout': exc.receipt}
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         result = {'error': str(exc)}
     print(json.dumps(result, ensure_ascii=True))

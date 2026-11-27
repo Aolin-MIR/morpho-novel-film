@@ -13,7 +13,7 @@ from h3_prompt import compile_reference_prompt
 from media_segments import fingerprint
 
 STOPPED = {'blocked', 'withdrawn', 'failed'}
-ACTIVE = {'queued', 'running'}
+ACTIVE = {'queued', 'running', 'waiting_model_decision'}
 FORMATS = {'feature', 'story', 'trailer', 'scene'}
 
 

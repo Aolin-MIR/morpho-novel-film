@@ -63,13 +63,31 @@ def ask(prompt, max_tokens, *, images=(), video=None, model=None):
         messages.append({'role':'user','content':[{'type':'text','text':prompt},*picture_blocks(images)]})
     else:
         messages.append({'role':'user','content':prompt})
-    route = {'model': model, 'primary_model': model}
+    from film_job_debug import run_model_request
+    from local_story_gateway import model_request_sha256, raise_model_timeout
+    from media_harness_shared.qwen_mcp import qwen_request
+
+    budget=max(1400,max_tokens+1000)
+    request_hash=model_request_sha256(model,messages,budget)
+    input_type='sampled-video-frames' if video is not None else 'images' if images else 'text'
+    route={'model':model,'primary_model':model,'input':input_type}
+
+    def primary():
+        return chat(model,messages,budget,on_route=route.update),route
+
+    def selected_qwen(retry):
+        original=retry['original']
+        answer=qwen_request(messages,budget,failure=original['failure'],decision=retry['decision'],
+                            primary_model=model,on_route=route.update)
+        return answer,{**route,'original_trace_id':original['trace_id'],'request_sha256':request_hash}
+
     try:
-        answer = chat(model, messages, max(1400, max_tokens + 1000), on_route=route.update)
+        return run_model_request(request_hash,primary,selected_qwen if not images else None)
     except (OSError, ProviderFailure) as error:
-        error.trace_id = route.get('trace_id')
+        error.trace_id=route.get('trace_id')
+        raise_model_timeout(error,error.trace_id,model,request_hash,qwen_supported=not images)
         raise
-    return answer, {**route, 'input': 'sampled-video-frames' if video is not None else 'images' if images else 'text'}
+
 
 
 def ask_safety(prompt, max_tokens, *, images=(), video=None):

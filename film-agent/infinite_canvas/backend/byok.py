@@ -6,6 +6,7 @@ import json
 import re
 import time
 from typing import Any
+from uuid import uuid4
 
 import httpx
 
@@ -57,7 +58,7 @@ def generate_text(prompt: str, *, system_prompt: str | None = None,
                   temperature: float = 0.7, max_tokens: int | None = 2000,
                   timeout: float = 120, model: str | None = None,
                   json_response: bool = False, enable_thinking: bool | None = None, _attempt: int = 0) -> str:
-    from local_story_gateway import on_dsw
+    from local_story_gateway import model_request_sha256, on_dsw, raise_model_timeout
     from media_harness_shared.model_routing import LUNA, SOL
 
     credential = current_credential()
@@ -69,9 +70,16 @@ def generate_text(prompt: str, *, system_prompt: str | None = None,
             messages.append({'role': 'system', 'content': system_prompt})
         messages.append({'role': 'user', 'content': f'{prompt}\n\n{contract}'})
         if on_dsw():
+            from media_harness_shared.model_policy import ProviderFailure
             from media_harness_shared.model_routing import chat
 
-            answer = chat(primary, messages, max_tokens or 16000, timeout=timeout)
+            route = {}
+            budget = max_tokens or 16000
+            try:
+                answer = chat(primary, messages, budget, timeout=timeout, on_route=route.update)
+            except (OSError, ProviderFailure) as error:
+                raise_model_timeout(error,route.get('trace_id'),primary,model_request_sha256(primary,messages,budget))
+                raise
         else:
             from local_story_gateway import SOL_MODEL, generate_json
 
@@ -94,6 +102,10 @@ def generate_text(prompt: str, *, system_prompt: str | None = None,
         return generate_text(prompt,system_prompt=system_prompt,temperature=temperature,
             max_tokens=max_tokens,timeout=timeout,model=model,json_response=json_response,
             enable_thinking=enable_thinking,_attempt=_attempt+1)
+    trace = uuid4().hex
+    headers['X-Trace-Id'] = trace
+    actual_model = payload.get('model') or credential.get('model') or credential['provider']
+    request_hash = model_request_sha256(actual_model,payload,max_tokens)
     try:
         with httpx.Client(timeout=timeout, follow_redirects=False) as client:
             response = client.post(endpoint, json=payload, headers=headers)
@@ -102,6 +114,10 @@ def generate_text(prompt: str, *, system_prompt: str | None = None,
         if response.status_code == 429:
             return retry_request('服务繁忙')
         if response.status_code in {408,500,502,503,504}:
+            from media_harness_shared.model_policy import ProviderFailure
+
+            error = ProviderFailure(response.status_code,response.text[:4096])
+            raise_model_timeout(error,trace,actual_model,request_hash)
             return retry_request('服务暂时未响应')
         if response.status_code >= 400:
             raise RuntimeError(f'模型服务返回 HTTP {response.status_code}')
@@ -140,7 +156,8 @@ def generate_text(prompt: str, *, system_prompt: str | None = None,
             raise RuntimeError('内容过长或格式未完整，已自动重新生成两次。请减少本次场面数量或分章生成。')
         return content.strip()
     except httpx.TimeoutException as exc:
-        return retry_request('本次等待较久')
+        raise_model_timeout(exc,trace,actual_model,request_hash)
+        raise
     except httpx.RequestError as exc:
         return retry_request('连接暂时中断')
     except (KeyError, IndexError, ValueError, TypeError) as exc:

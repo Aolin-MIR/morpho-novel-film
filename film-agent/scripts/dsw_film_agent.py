@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.error import URLError
 from urllib.request import ProxyHandler, build_opener
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
 from dotenv import dotenv_values
@@ -1943,6 +1944,54 @@ def execute(db, row, inputs, out):
     return actions[row['kind']](inputs, out)
 
 
+def record_model_timeout(db,row,out,error):
+    result = dict(error.receipt)
+    result['job_id'] = row['id']
+    result['actions'] = {
+        'check_original_receipt': ['status',row['id']],
+        'read_failure_evidence': ['job-debug',row['id']],
+        'continue_original_model': ['resume-model-timeout',row['id']],
+    }
+    if result['qwen_supported']:
+        result['actions']['choose_qwen'] = ['resume-model-timeout',row['id']]
+    result['resume_request']={'action':'continue_original_model','trace_id':result['trace_id'],
+                              'decision':'说明核对原回执后的实际选择依据'}
+    checkpoint = next((out/name for name in ('scene-planning.json','project-state.json')
+                       if (out/name).is_file()),None)
+    if checkpoint:
+        result['artifact'] = str(checkpoint)
+    with db:
+        db.execute("UPDATE jobs SET state='waiting_model_decision',result=?,error=?,updated_at=? WHERE id=?",
+                   (json_text(result),str(error),timestamp(),row['id']))
+
+
+def resume_model_timeout(db, identifier, decision):
+    if not isinstance(decision,dict) or set(decision)!={'action','trace_id','decision'}:
+        raise ValueError('提交 action、原 trace_id 和具体选择依据。')
+    action=decision['action']
+    reason=decision['decision']
+    if action not in ('continue_original_model','choose_qwen') or not isinstance(reason,str) or not reason.strip():
+        raise ValueError('请选择原模型或可用的共享 Qwen，并说明具体原因。')
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT state,result FROM jobs WHERE id=?',(identifier,)).fetchone()
+        if row is None or row['state']!='waiting_model_decision' or not row['result']:
+            raise ValueError('原任务未处于模型超时决策状态。')
+        original=json.loads(row['result'])
+        if not isinstance(decision['trace_id'],str) or original['trace_id']!=decision['trace_id']:
+            raise ValueError('必须核对当前等待原请求的追踪号。')
+        if action=='choose_qwen' and not original['qwen_supported']:
+            raise ValueError('该请求含真实图像或音画证据，须沿原模型续跑。')
+        authorization=uuid4().hex
+        retry={'action':action,'decision':reason.strip(),'authorization':authorization,
+               'request_sha256':original['request_sha256'],'original':original}
+        result={'signal':'model_retry_approved','model_retry':retry}
+        db.execute("UPDATE jobs SET state='queued',result=?,error=NULL,updated_at=? WHERE id=?",
+                   (json_text(result),timestamp(),identifier))
+    return {'job_id':identifier,'action':action,'original_trace_id':decision['trace_id'],
+            'request_sha256':retry['request_sha256'],'state':'queued'}
+
+
 def defer_story_transport(db, row, out, error):
     # Stay on the same task so dependencies and verified checkpoints keep their identity.
     checkpoint = out / 'scene-planning.json'
@@ -2012,7 +2061,7 @@ def work(db, lane, once, *, gpu=None):
     if lane == LEARNING_LANE:
         from film_case_learning import watch
         return watch(db,ROOT,personal_file,once=once)
-    from local_story_gateway import StoryOutputFormat, StoryOutputLimit, StoryPolicyBlocked, StoryTransportError
+    from local_story_gateway import StoryModelTimeout, StoryOutputFormat, StoryOutputLimit, StoryPolicyBlocked, StoryTransportError
     from render_h3_pilot import H3ExecutionFailed, H3ResumeRequired
     from film_project import Pending, Hold
     from film_job_debug import capture
@@ -2032,12 +2081,16 @@ def work(db, lane, once, *, gpu=None):
                 try:
                     out.mkdir(parents=True, exist_ok=True)
                     job_inputs=json.loads(row['inputs'])
-                    with capture(out) as trace:
+                    prior=json.loads(row['result']) if row['result'] else {}
+                    model_retry=prior.get('model_retry')
+                    with capture(out,model_retry=model_retry) as trace:
                         if row['kind']!='film-project':
                             trace.record('start',step=row['kind'],inputs=job_inputs,
                                          dependencies=json.loads(row['dependencies']))
                         try:
                             result=execute(db,row,job_inputs,out)
+                            if model_retry and not trace.model_retry_consumed:
+                                raise StoryModelTimeout({**model_retry['original'],'attempt_state':'request_changed'})
                         except Hold as exc:
                             trace.record('confirmation',reason=str(exc),checkpoint=exc.result)
                             raise
@@ -2085,6 +2138,8 @@ def work(db, lane, once, *, gpu=None):
                         submit(db,{'kind':'route-rejection','project':row['project'],
                                    'inputs':{'rejected_id':row['id'],'fact':request['objective']}})
 
+                except StoryModelTimeout as exc:
+                    record_model_timeout(db,row,out,exc)
                 except StoryTransportError as exc:
                     if row['kind'] in {'story-plan', 'repair-plan', 'review-shot', 'review-event', 'continue-edit', 'verify-edit', 'route-rejection', 'film-project', 'film-reference', 'film-checklist-brief', 'film-checklist-repair', 'film-narration', 'film-runtime-extension', 'film-debug', 'film-shot-reframe', 'film-tool-build', 'film-look-review', 'film-look-redesign', 'direct-cut', 'review-registered-join', 'revise-registered-join', 'media-tool-build', 'direct-creative-tool', 'film-director-captions', 'review-av', 'verify-timeline-patch'}:
                         defer_story_transport(db, row, out, exc)
@@ -2163,6 +2218,9 @@ def main():
     reopen.add_argument('id')
     resume = commands.add_parser('resume-story-outline')
     resume.add_argument('id')
+    model_resume = commands.add_parser('resume-model-timeout',
+        help='Resume the original task using an explicit choice bound to its timed-out request.')
+    model_resume.add_argument('id')
     commands.add_parser('film-tools')
     commands.add_parser('film-mcp', help='List the MCP model and shared media tools and their stdio entry point.')
     diagnostics=commands.add_parser('job-debug')
@@ -2215,6 +2273,8 @@ def main():
             ledger=output/'project-state.json'
             state=json.loads(ledger.read_text()) if ledger.is_file() else {}
             print(json_text(snapshot(db,production,spec,output,state)))
+        elif args.command == 'resume-model-timeout':
+            print(json_text(resume_model_timeout(db,args.id,json.load(sys.stdin))))
         elif args.command == 'resume-film-after-update':
             from film_project import job
             with db:

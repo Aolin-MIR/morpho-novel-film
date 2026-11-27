@@ -29,8 +29,10 @@ def encode(value):
 
 
 class JobTrace:
-    def __init__(self,out):
+    def __init__(self,out,model_retry=None):
         self.out=out
+        self.model_retry=model_retry
+        self.model_retry_consumed=False
         self.path=None
         self.lock=Lock()
         self.outputs=0
@@ -70,9 +72,36 @@ class JobTrace:
                 self.save('stderr',error.stderr)
 
 
+def run_model_request(request_sha256, primary, qwen=None):
+    trace=ACTIVE.get()
+    retry=trace.model_retry if trace else None
+    if not retry or retry['request_sha256']!=request_sha256:
+        return primary()
+    from film_edges import write_receipt
+    from local_story_gateway import StoryModelTimeout
+
+    receipt=trace.out/'model-resume.json'
+    with trace.lock:
+        saved=json.loads(receipt.read_text()) if receipt.is_file() else {}
+        if saved.get('authorization')==retry['authorization']:
+            if saved['state']!='complete':
+                raise StoryModelTimeout({**retry['original'],'attempt_state':'result_unknown'})
+            trace.model_retry_consumed=True
+            return saved['response'],saved['provider']
+        if retry['action']=='choose_qwen' and qwen is None:
+            raise ValueError('续跑所绑定的请求需要原多模态模型。')
+        write_receipt(receipt,{'authorization':retry['authorization'],'state':'requested','original':retry['original']})
+    response,provider=qwen(retry) if retry['action']=='choose_qwen' else primary()
+    with trace.lock:
+        write_receipt(receipt,{'authorization':retry['authorization'],'state':'complete','original':retry['original'],
+                               'response':response,'provider':provider,'decision':retry['decision']})
+        trace.model_retry_consumed=True
+    return response,provider
+
+
 @contextmanager
-def capture(out):
-    trace=JobTrace(out)
+def capture(out,*,model_retry=None):
+    trace=JobTrace(out,model_retry)
     token=ACTIVE.set(trace)
     try:
         yield trace
