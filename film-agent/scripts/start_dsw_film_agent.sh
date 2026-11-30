@@ -53,6 +53,16 @@ for old in morpho-agent-video morpho-agent-video-alt; do
     fi
 done
 
+image_session=morpho-film-image-gpu0
+if ! tmux has-session -t "=$image_session" 2>/dev/null; then
+    image_home="$(dirname -- "$(dirname -- "$root")")/book-video"
+    image_launcher="$image_home/workflow/start-local-image.sh"
+    tmux new-session -d -s "$image_session" -c "$image_home" bash -c \
+        'log=$1; shift; exec "$@" >> "$log" 2>&1' film-h3 "$root/h3/gpu-0-image-service.log" \
+        env BOOK_VIDEO_H3_VRAM_MIB=65536 BOOK_VIDEO_IMAGE_PORT=8797 \
+        "BOOK_VIDEO_H3_PID_FILE=$image_home/.cache/local-image/film-gpu0.pid" bash "$image_launcher" 0
+fi
+
 for lane in cpu research text text-repair planning planning-parallel planning-third planning-independent planning-redesign planning-redesign-alt picture project production-control assets mix narration case-learning; do
     session="morpho-agent-$lane"
     if ! tmux has-session -t "=$session" 2>/dev/null; then

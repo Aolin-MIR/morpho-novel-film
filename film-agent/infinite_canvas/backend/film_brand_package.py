@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from film_edges import write_receipt
 from media_segments import concat_segments, fingerprint
+from media_harness_shared.frames import decoded_frame_hashes as frame_hashes
 
 FPS = 24
 SECONDS = 4
@@ -62,13 +63,6 @@ def streams(info):
             or video['codec_name'] != 'h264' or video['pix_fmt'] != 'yuv420p'):
         raise ValueError('Readify 封装须使用 24fps H.264 YUV420p 影片。')
     return video, sound
-
-
-def frame_hashes(path):
-    result = ffmpeg('-threads', 2, '-i', path, '-map', '0:v:0', '-c:v', 'rawvideo',
-                    '-threads:v', 1, '-pix_fmt', 'yuv420p', '-fps_mode', 'passthrough',
-                    '-f', 'framehash', '-hash', 'sha256', '-')
-    return [line.rsplit(',', 1)[1].strip() for line in result.splitlines() if not line.startswith('#')]
 
 
 def timeline_for_package(data, brand, source_frames, destination):
@@ -124,7 +118,11 @@ def verify_clock(path, probe, frames):
         raise ValueError('封装后视频逐帧时间戳存在缺帧、重复或偏移。')
 
 
-def package(agent, inputs, out):
+def picture_proof(hashes):
+    return {'frames': len(hashes), 'frame_hashes_sha256': sha256(bytes.fromhex(''.join(hashes))).hexdigest()}
+
+
+def package(agent, inputs, out, *, mix_picture=None):
     source = agent.personal_file(inputs['media'])
     timeline = agent.personal_file(inputs['timeline'])
     brand = masters(agent.WORKSPACE)
@@ -135,7 +133,7 @@ def package(agent, inputs, out):
     data = json.loads(timeline.read_text(encoding='utf-8'))
     if agent.personal_file(data['media']) != source:
         raise ValueError('待封装时间线未绑定本次审过的正片。')
-    video, _ = streams(agent.probe(source))
+    video, body_audio = streams(agent.probe(source))
     body_frames = int(video['nb_frames'])
     video_offset = int(video['start_pts']) * Fraction(video['time_base'])
     if not 0 <= video_offset < Fraction(1, FPS):
@@ -178,7 +176,7 @@ def package(agent, inputs, out):
         ffmpeg('-i', picture, '-i', bookends[0], '-i', source, '-i', bookends[1],
                '-filter_complex_threads', 2, '-filter_complex', graph, '-map', '0:v:0',
                '-map', '[sound]', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '320k',
-               '-movflags', '+faststart', pending)
+               '-movie_timescale', RATE, '-movflags', '+faststart', pending)
         caption_receipt={}
         if rows:=record.get('viewer_captions'):
             from film_captions import write_srt
@@ -187,7 +185,7 @@ def package(agent, inputs, out):
             muxed=folder/'film-with-captions.mp4'
             ffmpeg('-i',pending,'-i',captions,'-map','0:v:0','-map','0:a:0','-map','1:s:0',
                    '-c:v','copy','-c:a','copy','-c:s','mov_text','-metadata:s:s:0','language=zho',
-                   '-disposition:s:0','default','-movflags','+faststart',muxed)
+                   '-disposition:s:0','default','-movie_timescale',RATE,'-movflags','+faststart',muxed)
             pending=muxed
             caption_receipt={'captions':str(captions),'captions_sha256':fingerprint(captions)}
         verify_clock(pending, agent.probe, total)
@@ -195,14 +193,15 @@ def package(agent, inputs, out):
         actual = frame_hashes(pending)
         if len(actual) != total:
             raise ValueError('成片解码帧数与封装时轴不一致。')
+        ffmpeg('-i', pending, '-map', '0:a:0', '-vn', '-f', 'null', '-')
         evidence = {}
         for role, path, begin, end in zip(('opening', 'body', 'closing'),
                  [brand_video[0], source, brand_video[1]], boundaries[:-1], boundaries[1:], strict=True):
-            expected = frame_hashes(path)
-            if actual[begin:end] != expected:
+            expected = mix_picture if role == 'body' and mix_picture is not None else picture_proof(frame_hashes(path))
+            observed = picture_proof(actual[begin:end])
+            if observed != expected:
                 raise ValueError(f'{role} 封装后解码画面与对应来源不一致。')
-            digest = sha256(bytes.fromhex(''.join(expected))).hexdigest()
-            evidence[role] = {'frames': [begin, end], 'frame_hashes_sha256': digest}
+            evidence[role] = {'frames': [begin, end], 'frame_hashes_sha256': observed['frame_hashes_sha256']}
         if masters(agent.WORKSPACE) != brand or fingerprint(source) != source_sha or fingerprint(timeline) != inputs['timeline_sha256']:
             raise ValueError('封装验证期间正片、时间线或母版发生变化。')
         digest = fingerprint(pending)
@@ -210,7 +209,9 @@ def package(agent, inputs, out):
     payload = {'version': VERSION, 'masters': brand, 'body_sha256': source_sha,
                'body_timeline_sha256': inputs['timeline_sha256'], 'film_sha256': digest,
                'fps': FPS, 'frames': total, 'sample_rate': RATE,
-               'source_audio_anchor_samples': round(video_offset*RATE), 'timeline': evidence}
+               'source_audio_anchor_samples': round(video_offset*RATE), 'timeline': evidence,
+               'body_picture_verification': 'mix-receipt' if mix_picture is not None else 'independent-decode',
+               'audio': {'body_codec': body_audio['codec_name'], 'delivery_codec': 'aac', 'delivery_bitrate': 320000}}
     record['brand'] = payload
     final_timeline = out / 'timeline.json'
     write_receipt(final_timeline, record)

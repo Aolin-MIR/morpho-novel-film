@@ -70,6 +70,53 @@ def loop_tone(raw,length):
     return target[:length]
 
 
+def prepare_bed(agent, segments, filename, out):
+    proof=agent.personal_file(filename)
+    data=json.loads(proof.read_text())
+    reports=data['repairs'] if 'repairs' in data else [data]
+    if not reports or len({row['target_shot'] for row in reports})!=len(reports):
+        raise ValueError('同一镜头只能登记一次可验证的底声修订。')
+    clips={s['shot_id']:s for s in segments}
+    for report in reports:
+        prepare_shot_bed(agent,clips,report,proof,out)
+
+
+def prepare_shot_bed(agent,clips,report,proof,out):
+    target=clips[report['target_shot']]
+    chosen=report['choice']
+    donor=clips[chosen['shot']]
+    if (target['native_dialogue'] or donor['native_dialogue']
+            or target['sound_scene']!=donor['sound_scene'] or not target.get('voiceover')):
+        raise ValueError('环境声修订只用于同场且无画内对白的旁白镜头。')
+    raw=report['raw']
+    evidence=chosen['evidence']
+    if (raw['sha256']!=target['sha256'] or target['sha256']!=report['target_sha256']
+            or len(normalized_words(raw['transcript']))<8 or not raw.get('expect_no_dialogue')
+            or evidence['sha256']!=donor['sha256'] or not evidence.get('exact')
+            or not evidence.get('expect_no_dialogue')
+            or normalized_words(evidence['transcript'])):
+        raise ValueError('环境声修订的实际原声证据与本版时间线不一致。')
+    source=verified(agent, donor, 'source', 'sha256')
+    first,last=chosen['window']
+    if not donor['cut'][0]<=first<last<=donor['cut'][1]:
+        raise ValueError('环境声音窗超出已登记素材。')
+    length=round((target['cut'][1]-target['cut'][0])*RATE)
+    audio=loop_tone(read_audio(source,first,last),length)
+    fade=min(round(.03*RATE),len(audio)//4)
+    if fade:
+        envelope=np.linspace(0.,1.,fade,dtype=np.float32)[:,None]
+        audio[:fade]*=envelope
+        audio[-fade:]*=envelope[::-1]
+    result=out/f"repaired-bed-{target['shot_id']}.wav"
+    with wave.open(str(result),'wb') as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(RATE)
+        wav.writeframes(np.rint(np.clip(audio,-1.,1.)*32767.).astype('<i2').tobytes())
+    target['narration_bed']={'source':str(result),'sha256':fingerprint(result),
+                             'decision':str(proof),'decision_sha256':fingerprint(proof)}
+
+
 def bed_and_voice(bed,voice,offset,level):
     length=len(bed)
     direct=np.zeros((length,2),dtype=np.float32)

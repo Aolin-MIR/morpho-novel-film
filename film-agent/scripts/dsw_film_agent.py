@@ -38,9 +38,10 @@ ROOT = WORKSPACE / 'morpho-personal' / 'film-agent'
 LANES = {
     'research': 'research', 'repair-plan': 'text-repair', 'story-plan': 'planning',
     'record-case': 'cpu', 'film-continuity-skill':'cpu', 'protected-effect':'cpu', 'film-prop-insert':'cpu', 'film-prop-reframe':'cpu', 'film-art-transition':'cpu', 'assemble': 'cpu', 'cut-evidence': 'cpu', 'openfilm': 'cpu',
+    'film-coverage-edit':'production-control',
     'film-sound-conform':'cpu', 'film-captions':'cpu', 'film-delivery-cut': 'production-control', 'film-project': 'project', 'film-reference': 'assets', 'film-mix': 'mix', 'film-package': 'mix', 'film-debug': 'text-repair', 'film-tool-build':'text-repair',
     'film-shot-reframe':'text-repair', 'film-checklist-brief':'production-control', 'film-checklist-repair':'production-control', 'film-narration':'narration', 'film-runtime-extension':'text-repair',
-    'dialogue-evidence': 'cpu', 'publish-screening': 'text',
+    'dialogue-evidence': 'cpu', 'dialogue-equivalence': 'text-repair', 'dialogue-local-repair': 'picture', 'publish-screening': 'text',
     'timeline-context': 'cpu', 'continuous-cut': 'cpu',
     'direct-cut': 'picture', 'registered-join': 'cpu', 'review-registered-join': 'picture',
     'revise-registered-join': 'picture', 'same-plate-join': 'cpu',
@@ -140,6 +141,8 @@ def connection():
         db.execute("""UPDATE jobs SET lane=? WHERE kind='story-plan' AND state='queued'
                     AND json_array_length(inputs,'$.gateway_redesign_parts')>0 AND lane NOT IN (?,?)""",
                    (REDESIGN_PLANNING,*REDESIGN_LANES))
+        db.execute("""UPDATE jobs SET lane='cpu' WHERE kind='film-reference' AND lane='assets'
+                       AND state='queued' AND json_type(inputs,'$.reference_recovery.image')='object'""")
         db.execute('''CREATE UNIQUE INDEX IF NOT EXISTS active_job_per_gpu ON jobs(assigned_gpu)
                       WHERE lane='video' AND state='running' AND assigned_gpu IS NOT NULL''')
     return db
@@ -201,8 +204,11 @@ def check_planning_scope(db, project, inputs):
             raise ValueError('台本断点和退件只能来自当前项目。')
         origin=db.execute('SELECT inputs FROM jobs WHERE id=? AND project=? AND kind=?',
                           (path.parent.name,project,'story-plan')).fetchone()
-        if origin is None or personal_file(json.loads(origin['inputs'])['source'])!=personal_file(inputs['source']):
+        prior=json.loads(origin['inputs']) if origin is not None else None
+        if prior is None or personal_file(prior['source'])!=personal_file(inputs['source']):
             raise ValueError('台本断点或退件与当前原著来源不同。')
+        if prior.get('options',{}).get('visual_direction','')!=inputs.get('options',{}).get('visual_direction',''):
+            raise ValueError('台本断点或退件的全片画风与当前任务不同。')
 
 
 def submit(db, spec, *, own_transaction=True):
@@ -224,8 +230,10 @@ def submit(db, spec, *, own_transaction=True):
             allowed_lanes = (*PLANNING_LANES,INDEPENDENT_PLANNING)
             lane = spec['lane'] if 'lane' in spec else planning_lane(db, project)
     else:
-        lane = spec.get('lane', LANES[kind])
-        allowed_lanes = (LANES[kind],)
+        default_lane = ('cpu' if kind == 'film-reference' and inputs.get('reference_recovery',{}).get('image')
+                        else LANES[kind])
+        lane = spec.get('lane', default_lane)
+        allowed_lanes = (default_lane,)
     if kind == 'render' and lane == 'video-alt':
         lane = VIDEO_LANE
     if lane not in allowed_lanes:
@@ -234,6 +242,9 @@ def submit(db, spec, *, own_transaction=True):
     if not isinstance(dependencies, list) or not all(isinstance(item, str) for item in dependencies):
         raise ValueError('依赖须提供队列任务 ID。')
     dependencies = sorted(set(dependencies))
+    if kind == 'film-coverage-edit':
+        from film_coverage_edit import scope
+        scope(sys.modules[__name__],db,project,inputs)
     if kind == 'film-project':
         from film_project import bind
         inputs = bind(sys.modules[__name__], db, project, inputs)
@@ -285,6 +296,12 @@ def submit(db, spec, *, own_transaction=True):
     if kind == 'film-sound-conform':
         from film_sound_conform import bind
         inputs=bind(db,project,inputs)
+    if kind == 'dialogue-equivalence':
+        from film_dialogue_equivalence import bind
+        dependencies=sorted(set(dependencies)|set(bind(db,project,inputs)))
+    if kind == 'dialogue-local-repair':
+        from film_dialogue_local_repair import bind
+        dependencies=sorted(set(dependencies)|set(bind(sys.modules[__name__],db,project,inputs)))
     if kind == 'film-captions':
         from film_captions import bind
         inputs=bind(db,project,inputs)
@@ -465,11 +482,15 @@ def claim(db, lane, gpu=None, *, accept_queued=True):
     with db:
         db.execute('BEGIN IMMEDIATE')
         if lane == VIDEO_LANE:
-            rows = db.execute("""SELECT * FROM jobs WHERE lane=? AND
-                                 ((state='running' AND assigned_gpu=?) OR
-                                  (state='queued' AND assigned_gpu IS NULL AND ?))
-                                 ORDER BY state='running' DESC, jobs.rowid""",
-                              (lane, gpu, accept_queued)).fetchall()
+            focus = ROOT/'video-focus.json'
+            order = json.loads(focus.read_text())['productions'] if focus.is_file() else []
+            rows = db.execute("""SELECT jobs.* FROM jobs
+                                 LEFT JOIN json_each(?) priority ON instr(
+                                     json_extract(jobs.inputs,'$.shot_contract'), '/' || priority.value || '/')>0
+                                 WHERE lane=? AND ((state='running' AND assigned_gpu=?) OR
+                                     (state='queued' AND assigned_gpu IS NULL AND ?))
+                                 ORDER BY state='running' DESC, priority.key IS NULL, priority.key, jobs.rowid""",
+                              (json_text(order), lane, gpu, accept_queued)).fetchall()
             if rows and rows[0]['state'] == 'running':
                 resume = db.execute('SELECT retry_at FROM render_resume WHERE job_id=?',
                                     (rows[0]['id'],)).fetchone()
@@ -794,9 +815,17 @@ def story_plan(inputs, out):
     monitor = {'repair':inputs.get('planning_repair'),'native_foley':inputs.get('native_foley',False),
                'tool_root':ROOT,'tools_applied':set(),'continued_shooting_hold':inputs.get('continued_shooting_hold'),
                'independent_screenplays':inputs.get('independent_screenplays'),
-               'gateway_redesign_parts':inputs.get('gateway_redesign_parts')}
+               'gateway_redesign_parts':inputs.get('gateway_redesign_parts'), 'project':out.parent.name}
     if previous:
-        monitor['previous_failure'] = json.loads(personal_file(previous).read_text())
+        receipt = personal_file(previous)
+        if receipt.parent.parent != out.parent:
+            raise ValueError('台本退件只能来自当前电影项目。')
+        monitor['previous_failure'] = json.loads(receipt.read_text())
+    own_failure = out/'failure.json'
+    if own_failure.is_file():
+        saved = json.loads(own_failure.read_text())
+        if saved.get('shot_text_rejection'):
+            monitor['own_shot_text_failure'] = saved
     def progress(message, completed, total):
         monitor['step'] = {'message':message,'completed':completed,'total':total}
         write_receipt(out / 'progress.json', monitor['step'])
@@ -823,7 +852,7 @@ def story_plan(inputs, out):
                                on_scene_planning=save_scene_planning, known_output_limit=inputs.get('known_output_limit'),
                                cached_scene_planning=cached)
     except Exception as exc:
-        evidence = {k:v for k,v in getattr(exc,'film_evidence',monitor).items() if k not in {'previous_failure','tool_root','tools_applied'}}
+        evidence = {k:v for k,v in getattr(exc,'film_evidence',monitor).items() if k not in {'previous_failure','own_shot_text_failure','tool_root','tools_applied'}}
         if issue := getattr(exc, 'issue', None):
             evidence = {**evidence,'contract_issue':issue}
         write_receipt(out/'failure.json',{**evidence,'actual':str(exc),'error_type':type(exc).__name__,
@@ -873,6 +902,8 @@ def assemble(inputs, out):
     mix_plan = inputs.get('mix')
     if len(segments) < 2:
         raise ValueError('剪接至少需要两个经指定的镜头。')
+    if any(clip.get('source_role','source')=='preview' for clip in segments):
+        raise ValueError('审片预览仅供取证，剪辑须绑定原生产回片。')
     paths = [personal_file(clip['source']) for clip in segments]
     hashes = [fingerprint(path) for path in paths]
     if len(set(hashes)) != len(hashes):
@@ -894,20 +925,43 @@ def assemble(inputs, out):
             receipt = personal_file(clip['dialogue_receipt'])
             lines = json.loads(receipt.read_text())['lines']
             duration=float(probe(path)['format']['duration'])
-            protect_native_dialogue(clip['cut'], digest, lines, source_duration=duration)
+            try:
+                protect_native_dialogue(clip['cut'], digest, lines, source_duration=duration)
+            except ValueError:
+                from film_job_debug import record as debug_event
+                debug_event('native-dialogue-cut-conflict',shot=clip.get('shot_id'),
+                            cut=clip['cut'],container_seconds=duration,source_sha256=digest,
+                            receipt=str(receipt),protected_windows=[
+                                [line.get('start_seconds'),line.get('end_seconds')] for line in lines])
+                raise
+    if mix_plan is not None and any(voice):
+        from film_voice_mix import narration_profiles
+
+        narration_profiles(segments,paths,voice)
     destination = out / 'draft.mp4'
     durations = []
     with TemporaryDirectory(dir=out) as temporary:
         def encode_segment(index):
             source,clip=paths[index],segments[index]
             target=Path(temporary)/f'{index:04d}.mp4'
-            prepare_segment(source,target,1536,864,clip['cut'],narration=voice[index],
-                            picture_filter=picture_crop(clip),threads=2,normalize_clip=mix_plan is None)
-            return target,float(probe(target)['format']['duration'])
+            preparation=prepare_segment(source,target,1536,864,clip['cut'],narration=voice[index],
+                            picture_filter=picture_crop(clip),threads=2,normalize_clip=mix_plan is None,
+                            narration_mix=clip.get('narration_mix'),
+                            narration_bed=clip.get('narration_bed',{}).get('source'),working_audio=mix_plan is not None)
+            info=probe(target)
+            video=next(x for x in info['streams'] if x['codec_type']=='video')
+            if mix_plan is not None:
+                frames=int(video['nb_frames'])
+                if frames!=round((clip['cut'][1]-clip['cut'][0])*24):
+                    raise ValueError(f"{clip.get('shot_id',index)} 的实际准备帧数与剪辑区间不一致。")
+                length=frames/24
+            else:
+                length=float(info['format']['duration'])
+            return target,length,preparation
 
         with ThreadPoolExecutor(max_workers=min(4,len(segments))) as pool:
             prepared=list(pool.map(encode_segment,range(len(segments))))
-        encoded,durations=map(list,zip(*prepared,strict=True))
+        encoded,durations,preparations=map(list,zip(*prepared,strict=True))
         unmixed = Path(temporary) / 'original.mp4' if mix_plan is not None else destination
         concat_segments(encoded, unmixed, durations=durations)
         if mix_plan is not None:
@@ -917,12 +971,13 @@ def assemble(inputs, out):
                 [(0., length) for length in durations], voice)
             music, effects = mix_assets(mix_plan)
             pending = Path(temporary) / 'mixed.mp4'
-            mix_score(unmixed, pending, music, effects, speech_windows=protected)
+            mix_score(unmixed, pending, music, effects, speech_windows=protected, lossless=True)
             pending.replace(destination)
     at = 0.0
     segments_receipt = []
-    for clip, duration in zip(segments, durations):
-        segments_receipt.append({**clip, 'timeline_in': at, 'timeline_out': at + duration})
+    for clip, duration, preparation in zip(segments, durations, preparations, strict=True):
+        segments_receipt.append({**clip, 'timeline_in': at, 'timeline_out': at + duration,
+                                 'preparation': preparation})
         at += duration
     timeline = out / 'timeline.json'
     record = {'media': str(destination), 'segments': segments_receipt}
@@ -1712,6 +1767,9 @@ def project_state(db, project):
             'agent_video_tools':[{'id':item['id'],'name':item['name'],'scope':item['contract']}
                                  for item in [*catalog(ROOT),*creative_catalog(ROOT).values()]],
             'timeline_tools': [
+                {'kind':'film-checklist-brief','inputs':{'production':'film project ID',
+                    'plan':'locked plan path','plan_sha256':'locked plan fingerprint'},
+                 'purpose':'只在需要调整时决定尚未派单的镜头优先级。'},
                 {'kind':'direct-creative-tool','inputs':{'source':{'job':'completed take','frames':'[first,last)'},
                    'intent':'one director intention','holdout':'optional separate take for initial registration'},
                  'purpose':'通过实片自行判断编写、试剪或发现及复用已审创作工具。'},
@@ -1727,6 +1785,9 @@ def project_state(db, project):
                 {'kind':'review-av','inputs':{'source':'registered film media','frames':'real frame range',
                     'question':'one question about picture and synchronized audio'},
                  'purpose':'用同一段实际视频与原声检查说话者、口型、语气和遮蔽。'},
+                {'kind':'dialogue-local-repair','inputs':{'production':'film project ID','shot':'shot ID',
+                    'rejection':'semantic repair verdict ID','window_evidence':'asr receipts for this shot or an alternate'},
+                 'purpose':'读实际画面和原声区间，选用同镜旧拍或同步裁掉问题时段，核对台词后接回制作。'},
                 {'kind':'timeline-patch','inputs':{'review_job':'approved cut candidate review or explicit edit/asset'},
                  'purpose':'对指定版进行等长画面或局部声桥修改，经复验登记新的可编辑工程。'},
                 {'kind':'direct-cut','inputs':{'cut_frame':'integer','objective':'viewer goal',
@@ -1778,10 +1839,22 @@ def execute(db, row, inputs, out):
             from film_project import reference
             return reference(service, inputs, out)
         from film_project_delivery import mix
-        return mix(service, db, inputs, out)
+        return mix(service, db, row['project'], inputs, out)
     if row['kind'] == 'film-package':
         from film_brand_package import package
-        return package(sys.modules[__name__], inputs, out)
+        from film_project import job, result
+
+        mix_picture=None
+        dependencies=json.loads(row['dependencies'])
+        if len(dependencies)==1:
+            parent=job(db,dependencies[0])
+            if (parent['project'],parent['kind'],parent['state'])==(row['project'],'film-mix','completed'):
+                mix_result=result(parent)
+                mix_picture=mix_result.get('decoded_picture')
+                if (mix_picture is not None and (mix_result['artifact_sha256']!=inputs['media_sha256']
+                        or personal_file(mix_result['artifact'])!=personal_file(inputs['media']))):
+                    raise ValueError('源片须与混音阶段已解码的产物是同一版本。')
+        return package(sys.modules[__name__], inputs, out, mix_picture=mix_picture)
     if row['kind']=='film-tool-build':
         from film_self_tools import author
         return author(sys.modules[__name__],db,row['project'],inputs,out)
@@ -1823,6 +1896,15 @@ def execute(db, row, inputs, out):
     if row['kind']=='film-sound-conform':
         from film_sound_conform import run
         return run(sys.modules[__name__],db,row,inputs,out)
+    if row['kind']=='film-coverage-edit':
+        from film_coverage_edit import execute as coverage_edit
+        return coverage_edit(sys.modules[__name__],db,row,inputs,out)
+    if row['kind']=='dialogue-equivalence':
+        from film_dialogue_equivalence import execute as check_dialogue
+        return check_dialogue(sys.modules[__name__],db,row,inputs,out)
+    if row['kind']=='dialogue-local-repair':
+        from film_dialogue_local_repair import execute as repair_dialogue
+        return repair_dialogue(sys.modules[__name__],db,row,inputs,out)
     if row['kind']=='film-captions':
         from film_captions import run
         return run(sys.modules[__name__],db,row,inputs,out)
@@ -2004,7 +2086,8 @@ def defer_story_transport(db, row, out, error):
                            (row['id'],)).fetchone()
         count = prior['count'] if prior else 0
         state = 'failed'
-        if count < len(STORY_RETRY_DELAYS):
+        synchronous_image_call = row['kind']=='film-reference' and error.trace_id.startswith('h3-image-')
+        if not synchronous_image_call and count < len(STORY_RETRY_DELAYS):
             retry_at = time.time() + STORY_RETRY_DELAYS[count]
             db.execute('''INSERT INTO story_transport_retry(job_id,count,retry_at,trace_id)
                           VALUES (?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET
@@ -2038,23 +2121,30 @@ def production_revision():
     code=ROOT/'code'
     modules=(
         'scripts/dsw_film_agent.py','scripts/film_project.py','scripts/film_project_delivery.py',
+        'scripts/film_coverage_edit.py',
         'scripts/film_production_checklist.py','scripts/film_delivery_cut.py','skills/film-production-checklist/SKILL.md',
         'scripts/film_style_review.py','scripts/render_film_foley.py','infinite_canvas/backend/novel_film.py',
+        'infinite_canvas/backend/video_prompts.py',
         'infinite_canvas/backend/film_score.py','infinite_canvas/backend/rented_h3.py',
         'infinite_canvas/backend/film_speech.py','infinite_canvas/backend/film_cut_methods.py',
-        'infinite_canvas/backend/media_segments.py',
-        'scripts/verify_dsw_film_dialogue.py',
+        'infinite_canvas/backend/media_segments.py','infinite_canvas/backend/film_voice_mix.py',
+        'scripts/dsw_film_narration.py','scripts/film_sound_conform.py',
+        'scripts/verify_dsw_film_dialogue.py','scripts/film_dialogue_equivalence.py',
+        'scripts/film_captions.py','scripts/film_event_review.py','scripts/film_dialogue_local_repair.py',
         'infinite_canvas/backend/film_job_debug.py','infinite_canvas/backend/local_story_gateway.py',
         'infinite_canvas/backend/film_local_inference.py','infinite_canvas/backend/film_continuity_skill.py',
         'scripts/film_identity_lock.py','infinite_canvas/backend/h3_prompt.py',
         'scripts/film_creative_tools.py','scripts/film_art_transition.py','scripts/film_timeline_patch.py',
+        'scripts/film_prop_insert.py','scripts/film_av_review.py',
+        'infinite_canvas/backend/film_picture_splice.py','infinite_canvas/backend/film_brand_package.py',
         'scripts/film_director_notes.py','scripts/publish_film_screening.py',
         'infinite_canvas/backend/film_experience.json','skills/film-art-direction/references/verified-methods.json',
         'skills/film-art-direction/references/continuity-cases.json',
     )
     return sha256(json_text([*(fingerprint(code/name) for name in modules),
                             fingerprint(WORKSPACE/'media_harness_shared/model_routing.py'),
-                            fingerprint(WORKSPACE/'media_harness_shared/media_io.py')]).encode()).hexdigest()
+                            fingerprint(WORKSPACE/'media_harness_shared/media_io.py'),
+                            fingerprint(WORKSPACE/'media_harness_shared/frames.py')]).encode()).hexdigest()
 
 
 def work(db, lane, once, *, gpu=None):
@@ -2063,7 +2153,7 @@ def work(db, lane, once, *, gpu=None):
         return watch(db,ROOT,personal_file,once=once)
     from local_story_gateway import StoryModelTimeout, StoryOutputFormat, StoryOutputLimit, StoryPolicyBlocked, StoryTransportError
     from render_h3_pilot import H3ExecutionFailed, H3ResumeRequired
-    from film_project import Pending, Hold
+    from film_project import Pending, Hold, wake_reference_dependencies
     from film_job_debug import capture
 
     runtime(lane, gpu)
@@ -2073,6 +2163,8 @@ def work(db, lane, once, *, gpu=None):
         if lane == 'project':
             write_receipt(ROOT/'.project-worker.json',{'revision':production_revision(),'pid':os.getpid()})
         while True:
+            if lane == 'project':
+                wake_reference_dependencies(sys.modules[__name__],db)
             service = h3_queue_state(gpu) if gpu is not None else 'idle'
             ready = local_advice_ready(db) if lane == 'local-advice' else service != 'offline'
             row = claim(db, lane, gpu, accept_queued=service == 'idle') if ready else None
@@ -2141,7 +2233,7 @@ def work(db, lane, once, *, gpu=None):
                 except StoryModelTimeout as exc:
                     record_model_timeout(db,row,out,exc)
                 except StoryTransportError as exc:
-                    if row['kind'] in {'story-plan', 'repair-plan', 'review-shot', 'review-event', 'continue-edit', 'verify-edit', 'route-rejection', 'film-project', 'film-reference', 'film-checklist-brief', 'film-checklist-repair', 'film-narration', 'film-runtime-extension', 'film-debug', 'film-shot-reframe', 'film-tool-build', 'film-look-review', 'film-look-redesign', 'direct-cut', 'review-registered-join', 'revise-registered-join', 'media-tool-build', 'direct-creative-tool', 'film-director-captions', 'review-av', 'verify-timeline-patch'}:
+                    if row['kind'] in {'story-plan', 'repair-plan', 'review-shot', 'review-event', 'continue-edit', 'verify-edit', 'route-rejection', 'film-project', 'film-reference', 'film-checklist-brief', 'film-checklist-repair', 'film-narration', 'film-runtime-extension', 'film-debug', 'film-shot-reframe', 'film-tool-build', 'film-look-review', 'film-look-redesign', 'direct-cut', 'review-registered-join', 'revise-registered-join', 'media-tool-build', 'direct-creative-tool', 'film-director-captions', 'review-av', 'verify-timeline-patch', 'dialogue-equivalence', 'dialogue-local-repair'}:
                         defer_story_transport(db, row, out, exc)
                     else:
                         with db:
@@ -2231,6 +2323,10 @@ def main():
     status = commands.add_parser('status')
     status.add_argument('id', nargs='?')
     commands.add_parser('gpu-status', help='Show the configured H3 queue slots.')
+    focus = commands.add_parser('focus-film', help='Prioritize pending reels by original production ID.')
+    focus.add_argument('ids', nargs='*')
+    compact = commands.add_parser('compact-feature', help='Select a shorter cut within the original full-book production.')
+    compact.add_argument('id')
     memory = commands.add_parser('experience', help='Read active experience and select reviewed methods.')
     memory.add_argument('stage', choices=sorted(film_experience.STAGES))
     memory.add_argument('--need', action='append', default=[])
@@ -2273,6 +2369,17 @@ def main():
             ledger=output/'project-state.json'
             state=json.loads(ledger.read_text()) if ledger.is_file() else {}
             print(json_text(snapshot(db,production,spec,output,state)))
+        elif args.command == 'compact-feature':
+            from film_coverage_edit import request_cut
+            print(request_cut(sys.modules[__name__],db,args.id))
+        elif args.command == 'focus-film':
+            from film_project import job
+            if len(set(args.ids)) != len(args.ids) or any(
+                    job(db, ident)['kind'] != 'film-project' for ident in args.ids):
+                parser.error('排拍优先顺序须使用不同的原电影制作编号。')
+            receipt={'productions':args.ids,'updated_at':timestamp()}
+            write_receipt(ROOT/'video-focus.json',receipt)
+            print(json_text(receipt))
         elif args.command == 'resume-model-timeout':
             print(json_text(resume_model_timeout(db,args.id,json.load(sys.stdin))))
         elif args.command == 'resume-film-after-update':

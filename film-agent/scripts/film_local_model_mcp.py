@@ -7,6 +7,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -18,7 +19,7 @@ if DSW_WORKSPACE.is_dir():
     sys.path.append(str(DSW_WORKSPACE))
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
-from media_harness_shared import mcp_media, qwen_mcp, trend_research
+from media_harness_shared import aesthetics, audio_post, diagnostics, mcp_media, qwen_mcp, trend_research
 
 MODEL = 'Qwen/Qwen3.8-27B-FP8'
 DRAFT = 'incoai/Qwen3.8-27B-DFlash2'
@@ -66,12 +67,30 @@ MEDIA_TOOLS = {
                              needs_workspace=True),
     'probe_audio': shared_tool('probe_audio', mcp_media.PROBE_DESCRIPTION, mcp_media.PROBE_SCHEMA,
                                needs_workspace=True),
+    'apply_voice_reverb': shared_tool('apply_voice_reverb', audio_post.DESCRIPTION, audio_post.SCHEMA,
+                                      needs_workspace=True),
     'search_audio_library': shared_tool('search_audio_library', mcp_media.SEARCH_DESCRIPTION,
                                         mcp_media.SEARCH_SCHEMA),
     'audition_audio_library': shared_tool('audition_audio_library', mcp_media.AUDITION_DESCRIPTION,
                                           mcp_media.AUDITION_SCHEMA, needs_workspace=True),
 }
-TOOLS = {**LOCAL_TOOLS, **MEDIA_TOOLS, **qwen_mcp.TOOLS, **trend_research.TOOLS}
+_PATH = {'type': 'string', 'minLength': 1}
+_VERSION = {'type': ['string', 'null']}
+EVIDENCE_TOOLS = {
+    'find_task_files': (diagnostics.find_task_evidence, '列出当前任务的回执、日志和实拍，也可按文件名检索。',
+                        mcp_media.tool_schema({
+                            'directory': {'type': 'string'}, 'query': {'type': 'string', 'maxLength': 180},
+                            'after': {'type': 'string'}, 'limit': {'type': 'integer', 'minimum': 1, 'maximum': 50},
+                        }, ())),
+    'read_task_file': (diagnostics.read_task_evidence, '分页读取当前任务内的文本证据。从非零偏移继续时，传入文件列表或上一页返回的 version。',
+                       mcp_media.tool_schema({'path': _PATH, 'offset': {'type': 'integer', 'minimum': 0},
+                                             'version': _VERSION}, ('path',))),
+    'inspect_task_media': (diagnostics.probe_task_media, '检查实际媒体的画幅、帧率、时长和音轨。',
+                           mcp_media.tool_schema({'path': _PATH, 'version': _VERSION}, ('path',))),
+}
+TOOLS = {**LOCAL_TOOLS, **MEDIA_TOOLS, **aesthetics.TOOLS, **qwen_mcp.TOOLS, **trend_research.TOOLS,
+         **{name: shared_tool(name, description, schema, needs_workspace=True)
+            for name, (_, description, schema) in EVIDENCE_TOOLS.items()}}
 
 
 class ToolUnavailable(Exception):
@@ -258,7 +277,8 @@ def complete(system, inputs, *, timeout=RESPONSE_TIMEOUT):
 
 def validate_arguments(name, arguments):
     schema = TOOLS[name]['inputSchema']
-    if name in MEDIA_TOOLS or name in qwen_mcp.TOOLS or name in trend_research.TOOLS:
+    if any(name in group for group in (MEDIA_TOOLS, EVIDENCE_TOOLS, aesthetics.TOOLS,
+                                       qwen_mcp.TOOLS, trend_research.TOOLS)):
         return mcp_media.validate_arguments(schema, arguments)
     properties = schema['properties']
     if (not isinstance(arguments, dict) or not set(schema['required']).issubset(arguments)
@@ -283,8 +303,11 @@ def project_workspace(root, workspace):
         raise ValueError('workspace 须为已有电影项目目录。')
     selected = root / workspace
     project_roots = (root / 'artifacts', root.parent / 'projects')
-    if selected.parent not in project_roots or selected.resolve(strict=True) != selected or not selected.is_dir():
-        raise ValueError('workspace 须指向 artifacts 或 projects 内的一个实际电影项目。')
+    task_scope = (selected.parent.parent == project_roots[0] and
+                  re.fullmatch(r'[a-f0-9]{24}', selected.name))
+    if ((selected.parent not in project_roots and not task_scope)
+            or selected.resolve(strict=True) != selected or not selected.is_dir()):
+        raise ValueError('workspace 须指向实际电影项目或 artifacts 下的一项制作任务。')
     return selected
 
 
@@ -296,6 +319,9 @@ def call_shared_media(root, name, arguments):
         return mcp_media.tts_for_workspace(workspace, **inputs)
     if name == 'probe_audio':
         return mcp_media.probe_for_workspace(workspace, **inputs)
+
+    if name == 'apply_voice_reverb':
+        return audio_post.reverb_for_workspace(workspace, **inputs)
 
     from film_shared_foley import recording_catalogue
 
@@ -309,12 +335,18 @@ def call_shared_media(root, name, arguments):
 
 def call(root, name, arguments):
     arguments = validate_arguments(name, arguments)
+    if name in aesthetics.TOOLS:
+        return aesthetics.call(name, arguments)
     if name in qwen_mcp.TOOLS:
         return qwen_mcp.call(name, arguments)
     if name in trend_research.TOOLS:
         return trend_research.call(name, arguments)
     if name in MEDIA_TOOLS:
         return call_shared_media(root, name, arguments)
+    if name in EVIDENCE_TOOLS:
+        workspace = project_workspace(root, arguments.pop('workspace'))
+        handler, _, _ = EVIDENCE_TOOLS[name]
+        return handler(workspace, **arguments)
     if name == 'local_model_status':
         return status(root)
     instructions = {
@@ -343,7 +375,7 @@ def rpc(root, message):
             return {**envelope, 'error': {'code': -32602, 'message': 'Unknown tool'}}
         try:
             output = call(root, name, params.get('arguments', {}))
-            if name in MEDIA_TOOLS:
+            if name in MEDIA_TOOLS or name in EVIDENCE_TOOLS or name in aesthetics.TOOLS:
                 output = {'result': output}
         except ToolUnavailable as exc:
             output = exc.result

@@ -28,7 +28,7 @@ def review_source(agent, name):
 
 
 def bind(agent, inputs):
-    if (set(inputs) - {'source', 'frames', 'question', 'dialogue'}
+    if (set(inputs) - {'source', 'frames', 'question', 'dialogue', 'recorded_line'}
             or not {'source', 'frames', 'question'} <= inputs.keys()):
         raise ValueError('请指定剪辑版本、实际帧区间和一个关键情节问题。')
     frames = inputs['frames']
@@ -39,6 +39,9 @@ def bind(agent, inputs):
             or not isinstance(question, str) or not 0 < len(question.strip()) <= 500):
         raise ValueError('事件审看只接受一个可定位、最长30秒的区间。')
     source = review_source(agent, inputs['source'])
+    if 'recorded_line' in inputs and (not isinstance(inputs['recorded_line'], str)
+            or not inputs['recorded_line'].strip() or 'dialogue' in inputs):
+        raise ValueError('已核实录对白只作为画面审看上下文。')
     speech = inputs.get('dialogue')
     if speech is not None:
         if (not isinstance(speech, dict) or set(speech) != {'source_frames', 'text'}
@@ -57,11 +60,11 @@ def validate_assessment(report, points):
             or not isinstance(observations, list) or not 1 <= len(observations) <= 8
             or any(not isinstance(item, dict) or type(item.get('frame')) is not int
                    or item['frame'] not in points or not isinstance(item.get('visible'), str)
-                   or not item['visible'].strip() for item in observations)
-            or any(not isinstance(report.get(key), str) or not report[key].strip()
-                   for key in ('uncertain', 'misread', 'next'))):
-        raise ValueError('事件审看须区分指定实帧可见事实、不确定项、可能的误读及下一步。')
-    return {key: report[key] for key in ('finding', 'observations', 'uncertain', 'misread', 'next')}
+                   or not item['visible'].strip() for item in observations)):
+        raise ValueError('事件审看须给出指定实帧上的可见事实。')
+    notes={key:value.strip() if isinstance(value:=report.get(key),str) else ''
+           for key in ('uncertain','misread','next')}
+    return {'finding':finding,'observations':observations,**notes}
 
 
 def cut_frame_count(agent, source):
@@ -132,18 +135,22 @@ def run(agent, inputs, out):
     if speech := inputs.get('dialogue'):
         from verify_dsw_film_dialogue import verify
         begin, finish = [(frame - start) / FPS for frame in speech['source_frames']]
-        evidence['audio'] = verify(clip, speech['text'], begin, finish, None, on_dsw=True)
+        from film_dialogue_equivalence import assess
+        audio = verify(clip, speech['text'], begin, finish, None, on_dsw=True)
+        evidence['audio'] = assess(agent, audio, {'event_question':inputs['question']})
     agent.configure_text()
     with agent.film_experience.applying('review'):
         raw = generate_json(
             STABLE_OCCLUSION_REVIEW + '\n你在核查同一版成片的一项关键因果。图片按实际帧号顺序排列。只判断提问涉及的行为、关系或结果。'
             '把确实看到的事情、可能误读及仍缺连续画面或声音的部分分开。若样本不足，选 uncertain 并写需核的精确范围。'
+            '入剪时已核的原底片对白只作为上下文。若结论取决于本版混音可懂度、说话人或口型，标明还缺的同期证据。'
             '同期转写只证明能听见什么；不能单凭抽帧和转写宣称嘴型完全同步或批准成片。'
             '返回 JSON {\"finding\":\"supported|contradicted|uncertain\",\"observations\":[{\"frame\":实际帧号,'
-            '\"visible\":\"可见事实\"}],\"uncertain\":\"仍缺什么或写无\",\"misread\":\"可能的具体误读或写无\",'
-            '\"next\":\"需要的最小后续动作或写无\"}。'
+            '\"visible\":\"可见事实\"}],\"uncertain\":\"仍缺什么\",\"misread\":\"具体误读\",'
+            '\"next\":\"最小后续动作\"}。没有疑点时可省略最后三个字段。'
             + agent.json_text({'question': inputs['question'], 'source_frames': points,
-                               'audio': evidence.get('audio')}), 3500,
+                               'audio': evidence.get('audio'),
+                               'recorded_line': inputs.get('recorded_line')}), 3500,
             images=review_images(clip, points, start, out),
         )
     assessment = validate_assessment(raw, points)

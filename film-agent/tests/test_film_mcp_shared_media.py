@@ -36,18 +36,43 @@ def test_existing_mcp_lists_case_and_media_tools(root):
     by_name = {row["name"]: row for row in result["tools"]}
     assert set(by_name) == {
         "local_model_status", "film_segment_draft", "film_hold_advice",
-        "check_tts", "probe_audio", "search_audio_library", "audition_audio_library", "qwen_request",
+        "check_tts", "probe_audio", "search_audio_library", "audition_audio_library", "apply_voice_reverb",
+        "film_aesthetics", "image_aesthetics", "qwen_request",
+        "research_recent_trends", "find_task_files", "read_task_file", "inspect_task_media",
     }
     assert by_name["check_tts"]["inputSchema"]["required"] == ["workspace", "audio", "expected"]
     assert by_name["check_tts"]["inputSchema"]["properties"]["gpu"] == (
         film_mcp.mcp_media.TTS_SCHEMA["properties"]["gpu"]
     )
     assert by_name["film_hold_advice"]["inputSchema"]["properties"] == film_mcp.HOLD_FIELDS
+    assert by_name["apply_voice_reverb"]["inputSchema"]["required"] == ["workspace", "audio", "space"]
 
 
-@pytest.mark.parametrize("workspace", ("artifacts/sample", "morpho-project"))
+def test_reverb_passes_the_original_task_scope_to_the_shared_tool(root, monkeypatch):
+    scope = root / "artifacts" / "sample" / ("f" * 24)
+    scope.mkdir()
+
+    def apply(workspace, *, audio, space, end, output):
+        assert workspace == scope
+        assert (audio, space, end, output) == ("voice/source.wav", "stone-hall", 1.5, "wet")
+        return {"audio": str(scope / "audio-effects/wet.wav"), "output": output}
+
+    monkeypatch.setattr(film_mcp, "complete", forbid_model)
+    monkeypatch.setattr(film_mcp.audio_post, "reverb_for_workspace", apply)
+    result = rpc(root, "apply_voice_reverb", {
+        "workspace": str(scope.relative_to(root)), "audio": "voice/source.wav",
+        "space": "stone-hall", "end": 1.5, "output": "wet",
+    })
+    assert result["isError"] is False
+    assert result["structuredContent"]["result"]["output"] == "wet"
+
+
+@pytest.mark.parametrize("workspace", ("artifacts/sample", "morpho-project", "film-task"))
 def test_tts_passes_real_workspace_and_optional_fields_to_shared_contract(root, monkeypatch, workspace):
     account_project = root.parent / "projects" / "second"
+    if workspace == "film-task":
+        workspace = "artifacts/sample/" + "a"*24
+        (root / workspace).mkdir()
     scope = account_project if workspace == "morpho-project" else root / workspace
     selected = str(scope) if workspace == "morpho-project" else workspace
     evidence = {"review": {"recommendation": "retry", "optimization": {"target": "asr"}}}
@@ -136,3 +161,23 @@ def test_shared_error_does_not_break_existing_mcp_status_compatibility(root, mon
     result = rpc(root, "local_model_status", {})
     assert result["isError"] is False
     assert result["structuredContent"] == local
+
+
+@pytest.mark.parametrize("name,ident,medium", [
+    ("film_aesthetics", "20", "film"), ("image_aesthetics", "69", "image"),
+])
+def test_aesthetic_discovery_reaches_the_real_shared_library_without_a_model(root, monkeypatch, name, ident, medium):
+    monkeypatch.setattr(film_mcp, "complete", forbid_model)
+    result = rpc(root, name, {"concept_ids": [ident]})
+    assert result["isError"] is False
+    value = result["structuredContent"]["result"]
+    assert value["medium"] == medium
+    assert value["concepts"][0]["id"] == ident
+    assert value["concepts"][0]["status"] == "concept_guidance"
+
+
+def test_aesthetic_mcp_reports_a_wrong_medium_instead_of_substituting(root, monkeypatch):
+    monkeypatch.setattr(film_mcp, "complete", forbid_model)
+    result = rpc(root, "image_aesthetics", {"concept_ids": ["20"]})
+    assert result["isError"] is True
+    assert result["structuredContent"]["status"] == "error"

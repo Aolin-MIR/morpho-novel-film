@@ -2,7 +2,7 @@
 
 from math import hypot, isfinite
 
-from film_speech import mandarin_word_match
+from film_speech import speech_line_usable
 
 METHODS = {
     'graphic-match': '让不同时间的轮廓、明暗和视线落点相接，画面先对上再揭开新地点。',
@@ -177,12 +177,7 @@ def protect_native_dialogue(cut, media_sha256, lines, *, source_duration=None):
     if not lines:
         raise ValueError('缺少经转写确认的原生对白范围。')
     for line in lines:
-        words_ok = line.get('exact') is True
-        if not words_ok and line.get('expected') and line.get('transcript'):
-            words_ok = mandarin_word_match(line['expected'], line['transcript']) == 'pronoun_homophone'
-        if line.get('word_match')=='approved_term_homophone' and line.get('approved_term_evidence'):
-            words_ok=True
-        if line.get('sha256') != media_sha256 or not words_ok:
+        if line.get('sha256') != media_sha256 or not speech_line_usable(line):
             raise ValueError('对白依据与该底片不一致或尚未通过转写。')
         start, end = line.get('start_seconds'), line.get('end_seconds')
         if 'end_seconds' in line and end is None:

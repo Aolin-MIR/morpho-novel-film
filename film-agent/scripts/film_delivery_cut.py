@@ -78,7 +78,9 @@ def terms_for_retry(agent,db,project,shot,raw,receipt):
 
 
 def run(agent,db,row,inputs,out):
+    from film_dialogue_equivalence import queue_if_needed
     from film_project_delivery import edit_omissions
+    from film_speech import speech_usable
     from local_story_gateway import generate_json
 
     parent=job(db,inputs['production'])
@@ -124,7 +126,10 @@ def run(agent,db,row,inputs,out):
                 if not readback.get('lines') or not all(
                     item['sha256']==raw['sha256'] and item.get('expected')==line for item in readback['lines']):
                     continue
-                if not result(speech).get('spoken_words_match'):
+                judged=queue_if_needed(agent,db,row['project'],shot,child,speech)
+                if judged['state']!='completed':
+                    continue
+                if not speech_usable(result(judged)):
                     if 'terms' not in prior:
                         path=verified(agent,raw,digest='sha256')
                         prior['terms']=terms_for_retry(agent,db,row['project'],shot,path,readback)

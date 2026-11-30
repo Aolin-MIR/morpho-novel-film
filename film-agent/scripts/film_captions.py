@@ -5,6 +5,7 @@ import re
 import subprocess
 
 from film_edges import write_receipt
+from film_speech import speech_line_usable, speech_usable, spoken_dialogue
 from film_project import job, result, verified
 from media_segments import fingerprint
 
@@ -52,15 +53,15 @@ def caption_rows(agent,data):
         if clip.get('native_dialogue'):
             evidence=agent.personal_file(clip['dialogue_receipt'])
             review=json.loads(evidence.read_text())
-            if not review.get('spoken_words_match', review.get('transcripts_exact')):
+            if not speech_usable(review):
                 raise ValueError('一条同期对白尚无可发布的语音依据。')
             for line in review['lines']:
-                if line['sha256']!=clip['sha256']:
+                if line['sha256']!=clip['sha256'] or not speech_line_usable(line):
                     raise ValueError('原生对白字幕属于不同底片。')
                 first=max(start,start+line['start_seconds']-clip_start)
                 last=min(end,start+(line['end_seconds'] or clip['cut'][1])-clip_start)
                 if first+.25<last:
-                    yield first,last,line['expected'],'dialogue'
+                    yield first,last,spoken_dialogue(line),'dialogue'
         if voice:=clip.get('voiceover'):
             actual=narration[clip['shot_id']]
             first=start+voice['delay_ms']/1000

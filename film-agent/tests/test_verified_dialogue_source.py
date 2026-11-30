@@ -70,3 +70,72 @@ def test_readback_accepts_valid_job_path_and_preserves_legacy_review_digest(tmp_
     assert path.read_bytes() == body
     with pytest.raises(ValueError, match="目录"):
         readback.copy_completed({**job, "result": {"artifact": source.replace("a-film", "other")}}, path)
+
+
+def test_semantic_release_reuses_native_window_and_captions_the_recorded_words(tmp_path, monkeypatch):
+    from contextlib import closing
+    from hashlib import sha256
+    import json
+    import sqlite3
+
+    import dsw_film_agent as film
+    from film_captions import caption_rows
+    from film_cut_methods import protect_native_dialogue
+    from film_dialogue_equivalence import queue_if_needed
+    from film_project import job, result
+    from film_speech import speech_usable
+    import local_story_gateway
+
+    monkeypatch.setattr(film, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(film, "configure_text", lambda: None)
+    monkeypatch.setattr(local_story_gateway, "generate_json",
+                        lambda *a, **k: {"decision":"accept","reason":"Same instruction and recipient."})
+    expected = "把这封信交给守门的人。"
+    actual = "这封信给门口的守卫。"
+    take_id, raw_id = "a" * 24, "b" * 24
+    movie = tmp_path / "shot.mp4"
+    movie.write_bytes(b"uniquely bound source")
+    digest = sha256(movie.read_bytes()).hexdigest()
+    raw = tmp_path / "dialogue-evidence.json"
+    line = {"expected":expected,"transcript":actual,"exact":False,"word_match":"mismatch",
+            "sha256":digest,"start_seconds":0.25,"end_seconds":2.5,"expect_no_dialogue":False}
+    summary = {"spoken_words_match":False,"transcripts_exact":False,"picture_review":"pending_review"}
+    raw.write_text(json.dumps({"lines":[line],**summary}))
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.executescript(film.DB_SCHEMA)
+        for identifier, kind, inputs, deps, output in [
+            (take_id, "render", {}, [], {"artifact":str(movie),"sha256":digest}),
+            (raw_id, "dialogue-evidence", {"source":str(movie)}, [take_id],
+             {**summary,"artifact":str(raw),"artifact_sha256":sha256(raw.read_bytes()).hexdigest()}),
+        ]:
+            with db:
+                db.execute("""INSERT INTO jobs (id,project,kind,lane,inputs,dependencies,state,result,updated_at)
+                              VALUES (?,'film',?,'cpu',?,?,'completed',?,'test')""",
+                           (identifier,kind,json.dumps(inputs),json.dumps(deps),json.dumps(output)))
+        shot = {"id":"shot","dialogue":expected,"dialogue_speaker":"邮差","beat":"信必须交给守门的人"}
+        take, readback = job(db,take_id), job(db,raw_id)
+        verdict = queue_if_needed(film,db,"film",shot,take,readback)
+        assert verdict["state"] == "queued" and not speech_usable(result(readback))
+        assert json.loads(verdict["dependencies"]) == [take_id,raw_id]
+        measured = film.execute(db,verdict,json.loads(verdict["inputs"]),tmp_path)
+        assert measured["spoken_words_match"] is False and speech_usable(measured)
+        proof = json.loads(Path(measured["artifact"]).read_text())
+        protect_native_dialogue((0,3),digest,proof["lines"])
+        with pytest.raises(ValueError,match="截断"):
+            protect_native_dialogue((0,2),digest,proof["lines"])
+        with pytest.raises(ValueError,match="底片"):
+            protect_native_dialogue((0,3),"c" * 64,proof["lines"])
+        assert list(caption_rows(film,{
+            "plan":{"film":{"narration":{"cues":[]}}},
+            "timeline":{"segments":[{"shot_id":"shot","timeline_in":10,"timeline_out":13,"cut":[0,3],
+                                    "sha256":digest,"native_dialogue":True,
+                                    "dialogue_receipt":measured["artifact"]}]},
+        })) == [(10.25,12.5,actual,"dialogue")]
+        monkeypatch.setattr(local_story_gateway, "generate_json",
+                            lambda *a, **k: {"decision":"repair","reason":"异常额外发声。"})
+        measured = film.execute(db,verdict,json.loads(verdict["inputs"]),tmp_path)
+        assert not speech_usable(measured)
+        proof = json.loads(Path(measured["artifact"]).read_text())
+        with pytest.raises(ValueError,match="尚未通过"):
+            protect_native_dialogue((0,3),digest,proof["lines"])

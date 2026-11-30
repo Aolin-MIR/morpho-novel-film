@@ -166,8 +166,10 @@ def confirm_story_delivery(plan, cut_type):
             or review.get('decision') != 'approved' or review.get('blocking_issues') != []):
         raise ValueError('完整影片须提供对应成片、无阻断问题的叙事验收。')
     evidence = review.get('evidence')
-    if not isinstance(evidence, dict):
+    if not isinstance(evidence, dict) or not evidence:
         raise ValueError('叙事验收须给出实际场次与银幕上的证据。')
+    if review.get('scope') == 'actual-cut-causality/v1':
+        required = evidence
     for role in required:
         item = evidence.get(role)
         if (not isinstance(item, dict) or type(item.get('scene')) is not int

@@ -42,12 +42,12 @@ def bind(agent, db, project, kind, inputs):
     if kind == 'verify-timeline-patch':
         if set(inputs) != {'patch_job'}:
             raise ValueError('复验须绑定一份确切的剪辑修改。')
-        return {**inputs,'verification_policy':'timeline-av/v3'},[scoped_job(db,project,inputs['patch_job'],{'timeline-patch'})['id']]
+        return {**inputs,'verification_policy':'timeline-av/v4'},[scoped_job(db,project,inputs['patch_job'],{'timeline-patch'})['id']]
     if 'review_job' in inputs:
         if set(inputs) != {'review_job'}:
             raise ValueError('采用的画面范围和版本须由候选复验回执确定。')
         row=scoped_job(db,project,inputs['review_job'],{'review-registered-join'})
-        return inputs,[row['id']]
+        return {**inputs,'recipe_version':'picture-patch/v2'},[row['id']]
     common={'edition_id','mix_id','method','asset_job','timeline_frames','source_frames','objective'}
     method=inputs.get('method')
     if (method not in PICTURE_METHODS|{'sound-bridge'}
@@ -70,7 +70,7 @@ def bind(agent, db, project, kind, inputs):
                                    or not -40<=inputs['gain_db']<=-12):
         raise ValueError('声桥须指定可控的相对增益。')
     return {**inputs,'base_hash':edition['sha256'],'index_hash':index['index_sha256'],
-            'recipe_version':'bounded-pcm/v2' if method=='sound-bridge' else 'picture-patch/v1'},[asset['id']]
+            'recipe_version':'bounded-pcm/v2' if method=='sound-bridge' else 'picture-patch/v2'},[asset['id']]
 
 
 def intersects(first,last,spans,kinds):
@@ -121,20 +121,10 @@ def direct_spec(agent,db,project,inputs):
     return {**inputs,'source':str(media),'source_sha256':output['sha256']}
 
 
-def encode_picture(base,source,spec,frames,out):
-    from film_registered_join import command
+def encode_picture(base, source, spec, frames, out):
+    from film_picture_splice import replace_picture
 
-    first,last=spec['timeline_frames']
-    q0,q1=spec['source_frames']
-    guides=[('0:v',0,first,'a'),('1:v',q0,q1,'p'),('0:v',last,frames,'b')]
-    clips=[x for x in guides if x[1]<x[2]]
-    filters=[f'[{source}]trim=start_frame={left}:end_frame={right},setpts=PTS-STARTPTS[{tag}]'
-             for source,left,right,tag in clips]
-    filters.append(''.join(f'[{part[3]}]' for part in clips)+f'concat=n={len(clips)}:v=1:a=0[v]')
-    command(['ffmpeg','-v','error','-xerror','-nostdin','-i',str(base),'-i',str(source),
-             '-filter_complex_threads','2','-filter_complex',';'.join(filters),'-map','[v]',
-             '-map','0:a','-map','0:s?','-c:v','libx264','-preset','fast','-crf','17','-threads','2',
-             '-c:a','copy','-c:s','copy','-movflags','+faststart',str(out)])
+    return replace_picture(base, source, spec['timeline_frames'], spec['source_frames'], frames, out)
 
 
 def sound_layer(source,spec,destination):
@@ -270,7 +260,7 @@ def prepare(agent,db,row,inputs,out):
             channels=next(x['channels'] for x in streams if x['codec_type']=='audio')
             encode_sound(base,asset,start,stop-start,channels,pending)
         else:
-            encode_picture(base,asset,spec,total,pending)
+            picture_proof=encode_picture(base,asset,spec,total,pending)
         pending.replace(media)
         if int(profile(agent,media)[0]['nb_frames'])!=total:
             raise ValueError('导出帧数不同，无法保证改动之外的时间线。')
@@ -296,7 +286,8 @@ def prepare(agent,db,row,inputs,out):
         data={'state':'prepared','request':spec,'media':str(media),'media_sha256':fingerprint(media),
               'base':str(base),'timeline':str(timeline),'timeline_sha256':fingerprint(timeline),
               'project':str(draft),'project_sha256':fingerprint(draft),
-              'layer':str(asset) if sound else None,'frames':total}
+              'layer':str(asset) if sound else None,'frames':total,
+              **({} if sound else {'picture_verification':picture_proof})}
         write_receipt(receipt,data)
     child=agent.submit(db,{'kind':'verify-timeline-patch','project':project,'inputs':{'patch_job':row['id']}})
     return {'state':'prepared','artifact':str(receipt),'artifact_sha256':fingerprint(receipt),'next_job':child}
@@ -403,7 +394,14 @@ def verify(agent,db,row,inputs,out):
     else:
         if audio_digest(base)!=audio_digest(media):
             raise ValueError('画面替换未保留实际原音频。')
-        proof['exact_base_audio']=True
+        from media_harness_shared.frames import decoded_frame_hashes
+
+        original=decoded_frame_hashes(base)
+        candidate=decoded_frame_hashes(media)
+        if (len(original)!=total or len(candidate)!=total
+                or original[:start]!=candidate[:start] or original[stop:]!=candidate[stop:]):
+            raise ValueError('成片复验发现替换范围外的画格发生变化。')
+        proof.update(exact_base_audio=True, exact_outside_frames=total-(stop-start))
     command(['ffmpeg','-v','error','-xerror','-nostdin','-i',str(media),'-map','0:v:0','-map','0:a:0',
              '-f','null','-'])
     agent.configure_text()

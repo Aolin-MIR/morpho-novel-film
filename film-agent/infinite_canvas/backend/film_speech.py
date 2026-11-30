@@ -42,6 +42,40 @@ def mandarin_word_match(expected, transcript):
 
 
 
+def semantic_speech_accepted(line):
+    review = line.get('semantic_review', {})
+    heard = normalized_words(line.get('transcript', ''))
+    if review.get('decision') != 'accept' or not heard or line.get('expect_no_dialogue'):
+        return False
+    if review.get('model') == 'gpt-6-luna':
+        return True
+    native = line.get('native_review', {})
+    observations = native.get('observations')
+    return (bool(observations) and native.get('source_sha256') == line.get('sha256')
+            and heard == normalized_words(observations[0].get('heard', ''))
+            and heard == normalized_words(line.get('expected', '')))
+
+
+def speech_line_usable(line):
+    if line.get('semantic_review', {}).get('decision') in {'repair', 'uncertain'}:
+        return False
+    return (line.get('exact') is True
+            or (bool(line.get('expected')) and bool(line.get('transcript'))
+                and mandarin_word_match(line['expected'], line['transcript']) == 'pronoun_homophone')
+            or (line.get('word_match') == 'approved_term_homophone' and bool(line.get('approved_term_evidence')))
+            or semantic_speech_accepted(line))
+
+
+def speech_usable(proof):
+    if (decision := proof.get('semantic_decision')) is not None:
+        return decision == 'accept'
+    return proof.get('spoken_words_match', proof.get('transcripts_exact')) is True
+
+
+def spoken_dialogue(line):
+    return line['transcript'].strip() if semantic_speech_accepted(line) else line['expected']
+
+
 def comparable_numeric_words(text):
     """Compare integers in transcripts without changing substantive words."""
     digits='零一二三四五六七八九'

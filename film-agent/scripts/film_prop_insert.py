@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 import subprocess
-from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
@@ -199,43 +198,9 @@ def submit_inputs(agent, db, project, inputs):
 
 
 def replace_at_shot_boundaries(agent, base, insert, target, total, output):
-    first,last=target
-    cmd=['ffmpeg','-nostdin','-v','error','-xerror']
-    ffprobe=['ffprobe','-v','error','-select_streams','v:0']
-    info=json.loads(command([*ffprobe,'-skip_frame','nokey','-show_entries',
-        'frame=best_effort_timestamp_time','-of','json',str(base)]))
-    keypoints={round(float(item['best_effort_timestamp_time'])*FPS) for item in info['frames']
-               if 'best_effort_timestamp_time' in item}
-    if not 0<first<last<total or not {first,last}<=keypoints:
-        raise ValueError('定点免转码替换需要两个现成的原镜关键帧。')
-    with TemporaryDirectory(dir=output.parent) as temp:
-        folder=Path(temp)
-        pattern=folder/'source-%d.mp4'
-        a,b,c=(folder/f'source-{i}.mp4' for i in range(3))
-        command([*cmd,'-i',str(base),'-map','0:v:0','-c:v','copy','-f','segment',
-                 '-segment_times',f'{first/FPS:.9f},{last/FPS:.9f}','-segment_time_delta','0.00005',
-                 '-reset_timestamps','1',str(pattern)])
-        if [agent.frame_count(piece) for piece in (a,b,c,insert)]!=[first,last-first,total-last,last-first]:
-            raise ValueError('分段包数量与实际剪辑点不一致。')
-        concat=folder/'pieces.ffconcat'
-        manifest=[(a,first),(insert,last-first),(c,total-last)]
-        concat.write_text('ffconcat version 1.0\n'+''.join(
-            f"file '{str(piece)}'\nduration {length/FPS:.9f}\n" for piece,length in manifest))
-        command([*cmd,'-f','concat','-safe','0','-i',str(concat),'-i',str(base),
-                 '-map','0:v:0','-map','1:a:0','-map','1:s?','-c','copy','-movflags','+faststart',str(output)])
-    for edge in (first,last):
-        def frame_hashes(path, start, count):
-            data=command([*cmd,'-ss',f'{start/FPS:.9f}','-i',str(path),'-an','-frames:v',str(count),
-                          '-threads','2','-f','framemd5','-']).decode()
-            return [item.rsplit(',',1)[-1].strip() for item in data.splitlines() if not item.startswith('#')]
-        start=edge-12 if edge==first else edge
-        reference=frame_hashes(base,start,12)
-        if len(reference)!=12 or reference!=frame_hashes(output,start,12):
-            raise ValueError('换剪改变了相邻原镜的实际解码画格。')
-    streams=lambda path: json.loads(command([*ffprobe,'-show_entries',
-        'stream=duration,time_base,nb_frames','-of','json',str(path)]))['streams'][0]
-    if streams(base)!=streams(output):
-        raise ValueError('换剪改变了画面的时钟。')
+    from film_picture_splice import replace_picture
+
+    return replace_picture(base, insert, target, [0, target[1]-target[0]], total, output)
 
 
 def execute(agent, db, row, inputs, out):
@@ -284,7 +249,7 @@ def execute(agent, db, row, inputs, out):
     specification={'method':'pickup','timeline_frames':spec['target'],'source_frames':[0,spec['frames']]}
     final=out/'revised.mp4'
     staging=out/'revised.part.mp4'
-    replace_at_shot_boundaries(agent,base,video,spec['target'],total,staging)
+    picture_proof=replace_at_shot_boundaries(agent,base,video,spec['target'],total,staging)
 
     def audio_packets(path):
         return command(['ffmpeg','-nostdin','-v','error','-i',str(path),'-map','0:a:0',
@@ -307,7 +272,7 @@ def execute(agent, db, row, inputs, out):
             'insert':str(video),'insert_sha256':fingerprint(video),'replaced_frames':spec['target'],
             'proof':str(proof),'proof_sha256':fingerprint(proof),'preserved_audio_packets':True,
             'timeline':str(timeline),'timeline_sha256':fingerprint(timeline),
-            'unchanged_decoded_boundary_frames':24,
+            'picture_verification':picture_proof,
             'edit_project':str(archive),'edit_project_sha256':fingerprint(archive),
             'continuity_skill':skill}
 

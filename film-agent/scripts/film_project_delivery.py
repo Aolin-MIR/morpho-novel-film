@@ -5,34 +5,66 @@ import json
 from pathlib import Path
 
 from film_edges import write_receipt
+from film_speech import speech_line_usable, speech_usable, spoken_dialogue
 from film_job_debug import run_command
-from film_brand_package import masters
+from film_brand_package import masters, picture_proof
 from media_segments import fingerprint, last_video_frame_boundary
-from publish_film_screening import STORY_REVIEWS, promote
+from publish_film_screening import promote
 from film_project import (ACTIVE, STOPPED, defer, enqueue, explain, job, report,
                           result, stop, verified)
+
+NARRATION_POLICY = 'approved-audiobook-reference/v1'
+
 
 CUT_TYPES = {'feature':'full-book','story':'story','trailer':'trailer','scene':'scene'}
 
 
+def recorded_narration_matches(path, text, voice):
+    direct=path.parent/'voice-reference.json'
+    if direct.is_file():
+        data=json.loads(direct.read_text())
+        entry=data.get('files',{}).get(path.name,{})
+        if data.get('voice')==voice and entry.get('text')==text and entry.get('sha256')==fingerprint(path):
+            return True
+    for directory in (path.parent,path.parent.parent):
+        proof=directory/'narration-ready.json'
+        if not proof.is_file():
+            continue
+        data=json.loads(proof.read_text())
+        if data.get('voice_reference')==voice and any(
+            data['recordings'].get(cue['shot_id'],{}).get('sha256')==fingerprint(path)
+            and data['recordings'][cue['shot_id']]['path']==str(path) and cue['text']==text
+            for cue in data['cues']):
+            return True
+    return False
+
+
 def narration_sources(agent, spec, plan, out):
-    cues = plan['film']['narration']['cues']
+    narration=plan['film']['narration']
+    cues=narration['cues']
     if not cues:
         return {}
-    sources = {key:agent.personal_file(path) for key,path in spec.get('narration',{}).items()}
-    pending = [cue for cue in cues if cue['shot_id'] not in sources]
+    voice=narration['voice_reference']
+    sources={}
+    for cue in cues:
+        key=cue['shot_id']
+        if path:=spec.get('narration',{}).get(key):
+            path=agent.personal_file(path)
+            if recorded_narration_matches(path,cue['text'],voice):
+                sources[key]=path
+    pending=[cue for cue in cues if cue['shot_id'] not in sources]
     if pending:
-        command = agent.WORKSPACE/'audio_drama/.venv/bin/python'
-        tool = agent.ROOT/'code/scripts/dsw_film_narration.py'
-        target = out/'voice'
+        import sys
+        tool=agent.ROOT/'code/scripts/dsw_film_narration.py'
+        target=out/'voice'
         target.mkdir(exist_ok=True,mode=0o700)
-        manifest = out/'narration-input.json'
-        write_receipt(manifest, {'direction':plan['film']['narration']['voice'],
-                     'cues':[{**cue,'id':cue['shot_id']} for cue in pending]})
-        run_command([str(command),str(tool),str(manifest),'--output',str(target)],check=True,
-                       capture_output=True,timeout=2400)
-        sources.update({cue['shot_id']:agent.personal_file(target/(cue['shot_id']+'.wav'))
-                        for cue in pending})
+        manifest=out/'narration-input.json'
+        write_receipt(manifest,{'voice_reference':voice,'rate':narration['voice_rate'],
+                                'direction':narration['voice'],
+                                'cues':[{**cue,'id':cue['shot_id']} for cue in pending]})
+        run_command([sys.executable,str(tool),str(manifest),'--output',str(target)],
+                    check=True,capture_output=True,timeout=2400)
+        sources.update({cue['shot_id']:agent.personal_file(target/(cue['shot_id']+'.wav')) for cue in pending})
     return sources
 
 
@@ -177,7 +209,9 @@ def prepare_narration(agent, inputs, out):
             raise ValueError(f'以下旁白的实录备选仍需新的录音窗口：{sorted(missing)}。')
         cues=[accepted.get(cue['shot_id'],cue) for cue in cues]
     receipt=out/'narration-ready.json'
-    write_receipt(receipt,{'request_sha256':inputs['request_sha256'],'cues':cues,'recordings':recordings})
+    write_receipt(receipt,{'request_sha256':inputs['request_sha256'],'cues':cues,'recordings':recordings,
+                          'voice_reference':data['narration']['voice_reference'],
+                          'voice_rate':data['narration']['voice_rate']})
     return {'artifact':str(receipt),'artifact_sha256':fingerprint(receipt),'cues':len(cues)}
 
 
@@ -331,6 +365,11 @@ def start_narration(agent,db,project,spec,plan,shots,state,out):
         return
     if ident:=state.get('narration_job'):
         previous=job(db,ident)
+        if json.loads(previous['inputs']).get('voice_policy') != NARRATION_POLICY:
+            state['retired_narration_job']=state.pop('narration_job')
+            state.pop('narration_recorded_alternatives',None)
+    if ident:=state.get('narration_job'):
+        previous=job(db,ident)
         if (previous['state']=='failed' and not state.get('narration_recorded_alternatives')
                 and any(text in (previous['error'] or '') for text in
                         ('旁白缩句不符合实际录音时窗','缩句实录仍超出窗口'))):
@@ -340,6 +379,8 @@ def start_narration(agent,db,project,spec,plan,shots,state,out):
                 state['narration_job']=enqueue(agent,db,project,'film-narration',
                     {**original,'prior_recording_directory':str(origin),'repair_method':'recorded-alternatives'})
                 state['narration_recorded_alternatives']={'from':ident,'to':state['narration_job']}
+        if previous['state']=='completed' and state.get('post_narration_routes'):
+            add_post_narration(agent,db,project,narration,shots,state,out,previous)
         return
     from rented_h3 import native_frames
 
@@ -347,24 +388,65 @@ def start_narration(agent,db,project,spec,plan,shots,state,out):
     for cue in narration['cues']:
         duration=shots[cue['shot_id']]['clip_seconds']
         windows[cue['shot_id']]=round(min(duration,native_frames(duration)/24)-.5,6)
-    request=out/'prepare-narration-input.json'
-    write_receipt(request,{'narration':narration,'windows':windows,
+    request=out/'prepare-narration-approved-reference.json'
+    voice={'voice_reference':'RAW_R114_T4' if project=='the-three-body-problem' else 'RAW_R190_T1',
+           'voice_rate':'+1%'}
+    write_receipt(request,{'narration':{**narration,**voice},'windows':windows,
                            'spec':{'narration':spec.get('narration',{})}})
     state['narration_job']=enqueue(agent,db,project,'film-narration',
-                                  {'request':str(request),'request_sha256':fingerprint(request)})
+        {'request':str(request),'request_sha256':fingerprint(request),'voice_policy':NARRATION_POLICY})
+
+
+def add_post_narration(agent,db,project,narration,shots,state,out,previous):
+    """Extend the exact completed recording request and reuse its verified takes."""
+    from rented_h3 import native_frames
+
+    inputs=json.loads(previous['inputs'])
+    prior=json.loads(verified(agent,inputs,'request','request_sha256').read_text())
+    known={cue['shot_id']:cue for cue in prior['narration']['cues']}
+    added=[cue for cue in narration['cues'] if cue['shot_id'] in state['post_narration_routes']
+           and cue['shot_id'] not in known]
+    if not added:
+        return
+    current={cue['shot_id']:cue for cue in narration['cues']}
+    scripts=prior.get('retains',{}).get('cues',{})
+    if any(ident not in current or current[ident]['text']!=scripts.get(ident,cue['text'])
+           for ident,cue in known.items()):
+        raise ValueError('旧旁白请求与当前台本不能逐条绑定。')
+    completed=json.loads(verified(agent,result(previous)).read_text())
+    recorded={cue['shot_id']:cue for cue in completed['cues']}
+    windows=dict(prior['windows'])
+    for cue in added:
+        key=cue['shot_id']
+        duration=shots[key]['clip_seconds']
+        windows[key]=round(min(duration,native_frames(duration)/24)-.5,6)
+    reuse={key:str(verified(agent,value,'path','sha256')) for key,value in completed['recordings'].items()}
+    recording={**prior['narration'],'cues':[recorded.get(cue['shot_id'],cue) for cue in current.values()]}
+    revised={'narration':recording,'windows':windows,
+             'spec':{'narration':{**prior['spec'].get('narration',{}),**reuse}},
+             'retains':{'job':previous['id'],'cues':{k:v['text'] for k,v in current.items()}}}
+    tag=sha256(agent.json_text(revised).encode()).hexdigest()
+    request=out/f'prepare-narration-{tag}.json'
+    write_receipt(request,revised)
+    state['narration_job']=enqueue(agent,db,project,'film-narration',
+        {'request':str(request),'request_sha256':fingerprint(request),'voice_policy':NARRATION_POLICY},
+        [previous['id']])
 
 
 def make_assembly(agent,db,project,spec,plan,out,state):
-    spec={k:spec[k] for k in ('music_dir','effects','narration') if k in spec}
+    spec={k:spec[k] for k in ('music_dir','effects','narration','narration_bed') if k in spec}
     if ident:=state.get('narration_job'):
         receipt=json.loads(verified(agent,result(job(db,ident))).read_text())
         plan=deepcopy(plan)
         from film_project import apply_runtime_extension
-        plan['film']['narration']['cues']=receipt['cues']
+        used={cue['shot_id'] for cue in plan['film']['narration']['cues']}
+        plan['film']['narration'].update({key:receipt[key] for key in ('voice_reference','voice_rate')})
+        plan['film']['narration']['cues']=[cue for cue in receipt['cues'] if cue['shot_id'] in used]
         apply_runtime_extension(plan,{})
         spec['narration']={key:str(verified(agent,item,key='path',digest='sha256'))
-                           for key,item in receipt['recordings'].items()}
-    request=out/'assembly-input.json'
+                           for key,item in receipt['recordings'].items() if key in used}
+    request=out/('assembly-input-frame-clock.json' if state.get('dialogue_frame_readback')
+                 else 'assembly-input.json')
     write_receipt(request,{'spec':spec,'plan':plan,'renders':state['renders'],'speech':state['speech']})
     return enqueue(agent,db,project,'film-mix',
                    {'request':str(request),'request_sha256':fingerprint(request)},
@@ -381,11 +463,12 @@ def recover_mix(agent,db,project,failed,state):
     methods={'ValueError: 剪辑时间超出镜头范围。':'exact-video-end',
              'ValueError: 此剪切会截断已确认的原生对白。':'exact-dialogue-clock'}
     method=methods.get(failed['error'])
-    if failed['state']!='failed' or not method or any(entry['method']==method for entry in history):
+    if failed['state']!='failed' or not method:
         return False
     inputs=json.loads(failed['inputs'])
     request=json.loads(verified(agent,inputs,'request','request_sha256').read_text())
     evidence=[]
+    readback={}
     for shot,render_id in request['renders'].items():
         if method=='exact-dialogue-clock' and shot not in request['speech']:
             continue
@@ -397,11 +480,25 @@ def recover_mix(agent,db,project,failed,state):
             receipt=json.loads(verified(agent,result(job(db,request['speech'][shot]))).read_text())
             matched=any(rounded_dialogue_end(0,end,line['start_seconds'],line['end_seconds'],duration)
                         for line in receipt['lines'])
+            if (not matched and shot not in state.get('dialogue_frame_readback',{})
+                    and any(line['end_seconds'] is not None
+                            and line['start_seconds']<end<line['end_seconds']<=duration
+                            for line in receipt['lines'])):
+                cues=[{'text':line['expected'],'in':line['start_seconds'],'out':end}
+                      for line in receipt['lines']]
+                readback[shot]=enqueue(agent,db,project,'dialogue-evidence',
+                    {'source':str(media),'source_sha256':fingerprint(media),'lines':cues},[render_id])
         else:
             matched=rounded_last_frame(info['streams'],duration,end)
         if matched:
             evidence.append({'shot':shot,'container_seconds':duration,'video_end':end,'render':render_id})
-    if not evidence:
+    if readback:
+        state.setdefault('dialogue_frame_readback',{}).update(readback)
+        state['speech'].update(readback)
+        state.pop('assembly',None)
+        state.pop('hold',None)
+        return True
+    if not evidence or any(entry['method']==method for entry in history):
         return False
     child=enqueue(agent,db,project,'film-mix',{**inputs,'repair_basis':method,'previous_mix':failed['id']},
                   json.loads(failed['dependencies']))
@@ -411,28 +508,84 @@ def recover_mix(agent,db,project,failed,state):
     return True
 
 
-def mix(agent,db,inputs,out):
+def conform_frame_clock(agent, db, inputs, out):
+    upstream=job(db,inputs['frame_clock_from'])
+    if upstream['kind']!='film-mix' or upstream['state']!='completed':
+        raise ValueError('帧时钟修订需要已完成的同一混音。')
+    mixed=json.loads(upstream['inputs'])
+    if any(inputs[key]!=mixed[key] for key in ('request','request_sha256')):
+        raise ValueError('混音时钟修订必须使用同一剪辑工程。')
+    data=result(upstream)
+    media=verified(agent,data)
+    timeline=json.loads(verified(agent,data,'timeline','timeline_sha256').read_text())
+    frames=round(timeline['segments'][-1]['timeline_out']*24)
+    picture=next(v for v in agent.probe(media)['streams'] if v['codec_type']=='video')
+    if ((picture['width'],picture['height'],picture['r_frame_rate'])!=(1536,864,'24/1')
+            or int(picture['nb_frames'])!=frames
+            or abs(float(picture['duration'])*24-frames)>.5):
+        raise ValueError('不能把缺帧或变帧率素材当作毫秒级时钟误差修复。')
+    draft=out/'draft.mp4'
+    pending=out/'draft.part.mp4'
+    # Snap packet clocks on the frame grid without changing encoded pictures or samples.
+    clock=('setts=pts=round((PTS-STARTPTS)*24*TB)/(24*TB):'
+           'dts=round((DTS-STARTPTS)*24*TB)/(24*TB):duration=1/(24*TB)')
+    run_command(['ffmpeg','-nostdin','-v','error','-xerror','-y','-i',str(media),
+                 '-map','0:v:0','-map','0:a:0','-c','copy','-bsf:v',clock,
+                 '-movflags','+faststart',str(pending)],check=True,capture_output=True,timeout=120)
+    from media_harness_shared.media_io import encoded_stream_sha256
+    original_streams=encoded_stream_sha256(media)
+    if agent.frame_count(pending)!=frames or encoded_stream_sha256(pending)!=original_streams:
+        raise ValueError('帧时钟修订改变了实际帧数或音画编码流。')
+    pending.replace(draft)
+    timeline.update(media=str(draft), frame_clock={'parent':upstream['id'],'frames':frames,
+                                                  'fps':24,'encoded_stream_sha256':original_streams})
+    path=out/'timeline.json'
+    write_receipt(path,timeline)
+    return {**data,'artifact':str(draft),'artifact_sha256':fingerprint(draft),
+            'timeline':str(path),'timeline_sha256':fingerprint(path),
+            'frame_clock_from':upstream['id']}
+
+
+def mix(agent,db,project,inputs,out):
+    from film_project import production_take
     from film_score import music_timeline, sound_timeline
+    if 'frame_clock_from' in inputs:
+        return conform_frame_clock(agent,db,inputs,out)
     request=verified(agent,inputs,'request','request_sha256')
     data=json.loads(request.read_text())
     spec,plan=data['spec'],data['plan']
     shots=[shot for scene in plan['scenes'] for shot in scene['shots']]
+    scene_by_shot={shot['id']:index for index,scene in enumerate(plan['scenes']) for shot in scene['shots']}
     cuts,segments=[],[]
     for shot in shots:
         ident=shot['id']
-        item=result(job(db,data['renders'][ident]))
+        take=production_take(db,project,data['renders'][ident])
+        item=result(take)
         media=verified(agent,item,digest='sha256')
         streams=agent.probe(media)['streams']
         v=next(x for x in streams if x['codec_type']=='video')
         if (v['width'],v['height'],v['avg_frame_rate'])!=(1536,864,'24/1'):
             raise ValueError(f'{ident} 的回片须为 1536×864、24fps。')
         length=last_video_frame_boundary(streams)
+        room=shot.get('narration_space')
+        if room is None:
+            scene=plan['scenes'][scene_by_shot[ident]]
+            setting=str(shot.get('location') or scene.get('location') or scene.get('title',''))
+            room='room' if any(word in setting for word in ('室内','办公室','舱内','室里','厅堂')) else 'open'
         clip={'source':str(media),'cut':[0,length],'sha256':item['sha256'],
-              'native_dialogue':bool(shot['dialogue']),'intent':shot['beat'],'shot_id':ident}
+              'native_dialogue':bool(shot['dialogue']),'intent':shot['beat'],'shot_id':ident,
+              'sound_scene':scene_by_shot[ident],'narration_space':room,'source_job':take['id'],
+              'source_role':'source'}
         if shot['dialogue']:
             receipt=result(job(db,data['speech'][ident]))
             path=verified(agent,receipt)
+            proof=json.loads(path.read_text())
+            if not speech_usable(proof) or not all(speech_line_usable(line) and
+                    line.get('sha256')==item['sha256'] and line.get('expected')==shot['dialogue']
+                    for line in proof['lines']) or len(proof['lines'])!=1:
+                raise ValueError(f'{ident} 的同期对白缺少当前底片的获准实录。')
             clip['dialogue_receipt']=str(path)
+            clip['spoken_dialogue']=spoken_dialogue(proof['lines'][0])
         cuts.append((0,length))
         segments.append(clip)
     cues={c['shot_id']:c for c in plan['film']['narration']['cues']}
@@ -444,6 +597,9 @@ def mix(agent,db,inputs,out):
             if cue['start']+length>min(cue['end'],clip['cut'][1]):
                 raise ValueError(f'{clip["shot_id"]} 的旁白不能在实际留白内自然念完。')
             clip['voiceover']={'source':str(voice),'delay_ms':round(cue['start']*1000),'duration':length}
+    if file:=spec.get('narration_bed'):
+        from film_sound_conform import prepare_bed
+        prepare_bed(agent,segments,file,out)
     music_dir=Path(spec.get('music_dir',str(agent.ROOT/'inputs/film-music'))).resolve(strict=True)
     if not music_dir.is_relative_to(agent.WORKSPACE):
         raise ValueError('乐库须位于个人工作区。')
@@ -455,8 +611,16 @@ def mix(agent,db,inputs,out):
            'effects':[{'source':str(path),'start':at,'duration':d,'cue':cue} for path,at,d,cue in effects]}
     r=agent.assemble({'segments':segments,'mix':audio},out)
     media=agent.personal_file(r['artifact'])
+    digest=fingerprint(media)
+    from media_harness_shared.frames import decoded_frame_hashes
+
+    picture=picture_proof(decoded_frame_hashes(media))
+    if picture['frames']!=round(r['duration']*24):
+        raise ValueError('混音产物的实际解码帧数与剪辑时间线不一致。')
     run_command(['ffmpeg','-nostdin','-v','error','-xerror','-i',str(media),
-                    '-map','0:v:0','-map','0:a:0','-f','null','-'],check=True,capture_output=True,timeout=480)
+                    '-map','0:a:0','-vn','-f','null','-'],check=True,capture_output=True,timeout=480)
+    if fingerprint(media)!=digest:
+        raise ValueError('混音产物在核对音画期间发生变化。')
     credits=[]
     for path in sorted({Path(item[0]) for item in effects}):
         proof=path.with_suffix('.generation.json')
@@ -465,81 +629,135 @@ def mix(agent,db,inputs,out):
             if record.get('origin')=='audio_drama.sound_library' and record['sha256']==fingerprint(path):
                 credits.append({key:record.get(key) for key in
                                 ('source','source_url','license','license_url','attribution','recording_sha256')})
-    return {**r,'artifact_sha256':fingerprint(media),'timeline_sha256':fingerprint(agent.personal_file(r['timeline'])),
-            'sound_credits':credits}
+    return {**r,'artifact_sha256':digest,'timeline_sha256':fingerprint(agent.personal_file(r['timeline'])),
+            'sound_credits':credits,'decoded_picture':picture}
 
 
-def key_questions(agent,plan,timeline,cut_type,out):
-    from local_story_gateway import generate_json
-    obligations=list(STORY_REVIEWS.get(cut_type,('本场关键变化',)))
+def review_cut_context(plan,timeline,cut_type,review_direction):
     scenes=plan['scenes']
-    shots=lambda selected:[{'id':s['id'],'beat':s['beat'],'shows':s['screen_action'],
-                            'end':s['last_frame'],'dialogue':s['dialogue']}
-                           for scene in selected for s in scene['shots']]
-    available={clip['shot_id'] for clip in timeline['segments']}
-    scopes=[(role,role,scenes) for role in obligations]
-    if cut_type=='full-book':
-        scopes.extend((f'主线段落 {i}',scene['coverage_note'],[scene]) for i,scene in enumerate(scenes,1)
-                       if len(scene['shots'])>0)
+    coverage=plan['film'].get('coverage_edit')
+    shots={shot['id']:shot for scene in scenes for shot in scene['shots']}
+    clips=timeline['segments']
+    actual=[]
+    for index,clip in enumerate(clips):
+        shot=shots[clip['shot_id']]
+        actual.append({'id':shot['id'],'beat':shot['beat'],'shows':shot['screen_action'],
+                       'end':shot['last_frame'],'dialogue':clip.get('spoken_dialogue',shot['dialogue']),
+                       'previous':clips[index-1]['shot_id'] if index else None,
+                       'next':clips[index+1]['shot_id'] if index+1<len(clips) else None,
+                       'clip':{key:clip[key] for key in ('timeline_in','timeline_out','source_in','source_out','sha256',
+                                                        'cut','native_dialogue') if key in clip}})
+    return {'film_type':cut_type,'review_direction':review_direction,
+            'required_cause_and_effect':coverage['sections'] if coverage else
+                  [scene.get('coverage_note') or scene.get('title') for scene in scenes],
+            'actual_edit':actual}
+
+
+def key_questions(agent,query,out):
+    from media_harness_shared.repair import case_digest
+    from media_harness_shared.validate_output import OutputIssue, accept_output
+
+    scope=case_digest('film-cut-causal-questions',query)
+    receipt=out/'review-selection.json'
+    saved=json.loads(receipt.read_text()) if receipt.is_file() else {}
+    prior=saved.get('baseline',saved)
+    prior_query=prior.get('query',{})
+    actual={clip['id']:clip for clip in query['actual_edit']}
+    targets=set(actual)
+    retained=[]
+    if ({k:v for k,v in prior_query.items() if k!='actual_edit'}==
+            {k:v for k,v in query.items() if k!='actual_edit'}):
+        old={clip['id']:clip for clip in prior_query['actual_edit']}
+        targets={shot for shot,clip in actual.items() if old.get(shot)!=clip}
+        retained=[row for row in prior['accepted']['checks'] if row['shot'] in actual.keys()-targets]
+        # A removed shot can leave a causal question without evidence. Its surviving
+        # neighbors are included above because their actual cut links changed.
+
+    def validate(answer, *, allowed=actual, keep=()):
+        rows=answer.get('checks') if isinstance(answer,dict) else None
+        if (not isinstance(rows,list) or any(
+                not isinstance(row,dict) or not isinstance(row.get('shot'),str) or row['shot'] not in allowed
+                or not isinstance(row.get('question'),str) or not 0<len(row['question'].strip())<=500
+                or not isinstance(row.get('role'),str) or not row['role'].strip() for row in rows)):
+            raise OutputIssue('causal_checks','/checks','逐个关键疑问绑定唯一实际镜号',rows)
+        combined=[*keep,*rows]
+        if (not combined or len({row['role'] for row in combined})!=len(combined)
+                or len({row['shot'] for row in combined})!=len(combined)):
+            raise OutputIssue('causal_checks','/checks','保留原题并为实剪疑问分配不重复的主题和镜号',combined)
+        return combined
+
+    if saved.get('scope')==scope and saved.get('accepted'):
+        return validate(saved['accepted'])
+    if retained and not targets:
+        write_receipt(receipt,{'scope':scope,'query':query,'accepted':{'checks':retained}})
+        return retained
+
+    from local_story_gateway import generate_json
+
     agent.configure_text()
-    if cut_type=='story':
-        candidates=[x for x in shots(scenes) if x['id'] in available]
-        query={'roles':obligations,'shots':candidates}
-        instruction=(
-            '为单故事的各项关键因果分别选一条真实入剪镜头。用 shots 内的 id 和 roles 内的原名。'
-            '问观众能否从实际画面和声音理解对应事实，允许包含前后切点。'
-            '避免把局部物件或地域细节当作剧情硬条件。'
-            '输出 {"checks":[{"role":"原名","shot":"真实 id","question":"可据声画回答的问题"}]}。')
-        for attempt in range(2):
-            answer=generate_json(instruction+agent.json_text(query),2800,
-                                 routing={'stage':'单故事关键因果抽检'})
-            write_receipt(out/'review-selection.json',{'step':'select-causal-review','input':query,'actual':answer})
-            rows=answer.get('checks')
-            if isinstance(rows,list) and len(rows)==len(obligations) and all(
-                    isinstance(item,dict) and isinstance(item.get('role'),str) and item['role'] in obligations
-                    and isinstance(item.get('shot'),str) and item['shot'] in available
-                    and isinstance(item.get('question'),str) and 0<len(item['question'].strip())<=500
-                    for item in rows) and {item['role'] for item in rows}==set(obligations):
-                by_role={item['role']:item for item in rows}
-                return [by_role[role] for role in obligations]
-            query={**query,'previous':answer,'validation_error':'每种角色恰好一个规范镜号和具体问题。'}
-        raise ValueError('单故事关键因果审看未能对应当前实剪时间线。')
-    checks=[]
-    for role, intended, selected in scopes:
-        candidates=shots(selected)
-        allowed={s['id'] for s in candidates}&available
-        query={'required_fact':intended,'shots':candidates}
-        instruction=(
-            '只为这一个叙事要求选一条需要核对的镜头。从 shots 逐字复制实际镜头 id，不要给中文标题。'
-            '问题核对观众能否看懂关键因果。不要把可改编的局部物件、地点或动作细节当作必保事实，除非后文依赖它。'
-            '只返回 JSON {"shot":"实际镜头编号","question":"看片问题"}。')
-        previous=None
-        for attempt in range(2):
-            if attempt:
-                query={**query,'invalid_response':previous,
-                       'validation_error':'shot 必须是 shots 中原有 id；question 必须为非空、最多500字的字符串。'}
-            answer=generate_json(instruction+agent.json_text(query),2600)
-            write_receipt(out/'review-selection.json',{'step':'select-causal-review','expected':role,
-                                                      'input':query,'actual':answer})
-            if (isinstance(answer.get('shot'),str) and answer['shot'] in allowed
-                    and isinstance(answer.get('question'),str) and 0<len(answer['question'].strip())<=500):
-                checks.append({'role':role,'shot':answer['shot'],'question':answer['question']})
-                break
-            previous=answer
-        else:
-            raise ValueError(f'无法为「{role}」选出实际剪辑镜头，见 review-selection.json。')
-    return checks
+    def request(previous):
+        return generate_json(
+            '为这次实剪选最少、能辨别主要因果是否成立的审看问题。'
+            '重点看人物选择、后果和陌生观众容易误解的跳转。按实剪覆盖开场、主要选择、后果和结尾。'
+            '同一切点的问题合写。美学手法只有造成实质误读时才提问。'
+            '按 review_direction 调整该看什么和检查强度，维持关键因果、信息可理解和真实同期的验收。'
+            '只从 candidate_shots 选补查镜号。retained 已覆盖的主题与镜号不重复；没有新增疑点可给空列表。'
+            '输出 JSON {"checks":[{"role":"具体的观众疑问主题","shot":"实际镜号","question":"音画核对问题"}]}。'
+            +agent.json_text({**query,'candidate_shots':[clip['id'] for clip in query['actual_edit']
+                                                       if clip['id'] in targets],
+                              'retained':retained,'previous':previous}),3500,routing={'stage':'正片关键因果抽查'})
+    def record(failure):
+        write_receipt(receipt,{'scope':scope,'failure':failure,'baseline':prior if prior.get('accepted') else {}})
+    _,rows=accept_output('film-cut-causal-questions',request,
+                         lambda value:validate(value,allowed=targets,keep=retained),record,
+                         previous=saved.get('failure') if saved.get('scope')==scope else None)
+    write_receipt(receipt,{'scope':scope,'query':query,'accepted':{'checks':rows}})
+    return rows
 
 
-def second_look(agent,proof,original_frames):
+def review_window_reuse(agent, row, request, media, digest, out):
+    """Compare the original reviewed continuous event against the current master."""
+    from tempfile import TemporaryDirectory
+    from film_event_review import film_timeline_access, extract_continuous
+    from media_harness_shared.media_io import source_signature
+
+    previous=json.loads(row['inputs'])
+    if any(previous.get(key)!=request.get(key) for key in ('frames','question','dialogue','recorded_line')):
+        return None
+    if row['state']!='completed':
+        return None
+    proof=json.loads(verified(agent,result(row)).read_text())
+    if (proof.get('finding')!='supported' or ('audio' in proof and not speech_line_usable(proof['audio']))
+            or proof.get('frames')!=request['frames'] or proof.get('question')!=request['question']
+            or proof.get('source_sha256')!=previous['source_sha256']
+            or proof.get('extractor_sha256')!=fingerprint(Path(film_timeline_access.__file__))
+            or not proof.get('clip_sha256')):
+        return None
+    signature=source_signature(media)
+    with TemporaryDirectory(dir=out) as temp:
+        clip=Path(temp)/'event.mp4'
+        extract_continuous(media,*request['frames'],clip)
+        if source_signature(media)!=signature:
+            raise ValueError('提取连续音画期间成片发生变化。')
+        if fingerprint(clip)!=proof['clip_sha256']:
+            return None
+    return {'review_job':row['id'],'source_sha256':proof['source_sha256'],
+            'current_sha256':digest,'clip_sha256':proof['clip_sha256']}
+
+
+def second_look(agent,proof,original_frames,*,dialogue=None):
     from local_story_gateway import generate_json
     agent.configure_text()
     answer=generate_json(
         '你已读过一段实剪的关键因果回执。仅在有明确疑点且缩小范围能看到之前没看到的新帧时，选直接相关的短区间。'
         '不能因为抽帧意见派拍。返回 {"frames":[开始帧,结束帧],"question":"精准疑点"}，或 {"frames":null}。'
-        +agent.json_text({'proof':proof,'allowed_frames':original_frames})[:10000],2000)
+        '有已核源声且当前结果确实依赖成片里能否听清时，返回 {"hear":true,"question":"具体要核的混音问题"}。'
+        +agent.json_text({'proof':proof,'allowed_frames':original_frames,'has_recorded_dialogue':bool(dialogue)})[:10000],2000)
     frames=answer.get('frames')
     question=answer.get('question')
+    if (answer.get('hear') is True and dialogue and isinstance(question,str)
+            and 0<len(question.strip())<=500):
+        return {'frames':original_frames,'question':question,'dialogue':dialogue}
     if (not isinstance(frames,list) or len(frames)!=2 or any(type(v) is not int for v in frames)
             or not original_frames[0]<=frames[0]<frames[1]<=original_frames[1]
             or frames==original_frames or not isinstance(question,str) or not 0<len(question.strip())<=500):
@@ -572,7 +790,7 @@ def adjacent_dialogue_evidence(plan,timeline,shot_id,question,clip_frames,known)
         if any(old.get('frames')==[first,end] and old.get('audio') for old in known):
             continue
         return {'frames':[first,end],'dialogue':{'source_frames':[start,stop],
-                   'text':shots[speaker['shot_id']]['dialogue']},
+                   'text':speaker.get('spoken_dialogue') or shots[speaker['shot_id']]['dialogue']},
                 'question':question+' 请用实际同期对白及其说完以后接上的画面判断。'
                    '区分片中真实可理解的结果、需要看见的关系，以及可以合理省略的过程。'}
     return None
@@ -633,14 +851,20 @@ def recover_review_context(agent,plan,timeline,entry,revised,max_frames):
     first=max(0,min(candidates[key]['frames'][0] for key in use)-12)
     last=min(max_frames,max(candidates[key]['frames'][1] for key in use)+12)
     old=revised.get('frames') or []
-    if last-first>720 or last<=first or (len(old)==2 and old[0]<=first<last<=old[1]):
+    if len(old)==2:
+        first,last=min(first,old[0]),max(last,old[1])
+        if [first,last]==old:
+            return None
+    original=entry['decision']['question']
+    question=f'{original} 补看时同时保留先前可见的反例。{question}'
+    if last-first>720 or last<=first or len(question)>500:
         return None
     return {'frames':[first,last],'question':question}
 
 
-def editorial_review(agent,db,project,plan,check,proof,prior,reviewed,media,digest,state,out,*,timeline=None):
+def editorial_review(agent,db,project,plan,check,proof,reviewed,media,digest,state,out,*,timeline=None):
     if (proof.get('source_sha256')!=digest or proof.get('finding') not in {'uncertain','contradicted'}
-            or any('audio' in item and not item['audio']['exact'] for item in (prior,proof))):
+            or ('audio' in proof and not speech_line_usable(proof['audio']))):
         return None
     adaptations=state.setdefault('editorial_adaptations',{})
     role=check['role']
@@ -656,7 +880,7 @@ def editorial_review(agent,db,project,plan,check,proof,prior,reviewed,media,dige
                 or answer['question'].strip()==check['question'].strip()):
             return None
         request=json.loads(reviewed['inputs'])
-        keep={k:request[k] for k in ('frames','dialogue') if k in request}
+        keep={k:request[k] for k in ('frames','dialogue','recorded_line') if k in request}
         entry['review']=enqueue(agent,db,project,'review-event',
                                 {'source':str(media),**keep,'question':answer['question']})
         entry['state']='reviewing'
@@ -669,12 +893,13 @@ def editorial_review(agent,db,project,plan,check,proof,prior,reviewed,media,dige
     if tested['state']=='completed':
         revised=json.loads(verified(agent,result(tested)).read_text())
         if (revised['source_sha256']==digest and revised['finding']=='supported'
-                and ('audio' not in revised or revised['audio']['exact'])):
+                and ('audio' not in revised or speech_line_usable(revised['audio']))):
             entry['state']='accepted'
             return revised
         entry['outcome']=revised
         if (timeline is not None and 'additional_context' not in entry and revised['source_sha256']==digest
-                and revised['finding']=='uncertain'):
+                and revised['finding'] in {'uncertain','contradicted'}
+                and str(revised.get('uncertain','')).strip() not in {'','无','无。'}):
             context=recover_review_context(agent,plan,timeline,entry,revised,agent.frame_count(media))
             entry['additional_context']=context
             if context:
@@ -757,7 +982,7 @@ def edition_plan(spec,plan,timeline,media,duration,slug,evidence,*,sound_credits
             if shot['dialogue'] and clip.get('dialogue_receipt'):
                 speaker=shot.get('dialogue_speaker')
                 lines.append({'start':clip['timeline_in'],'end':min(end,clip['timeline_out']),
-                              'kind':'对白','text':shot['dialogue'],'evidence':'入剪镜头的原声转写',
+                              'kind':'对白','text':clip.get('spoken_dialogue') or shot['dialogue'],'evidence':'入剪镜头的原声转写',
                               **({'speaker':speaker} if speaker else {})})
             if shot['id'] in cues and (voice:=clip.get('voiceover')) and 'duration' in voice:
                 onset=clip['timeline_in']+voice['delay_ms']/1000
@@ -783,28 +1008,11 @@ def edition_plan(spec,plan,timeline,media,duration,slug,evidence,*,sound_credits
             'story':'单故事','trailer':'预告片','scene':'场景'}[spec['format']],
             'summary':plan['film']['hook'],'sha256':digest,'scenes':titles,
             'story_review':{'sha256':digest,'body_sha256':brand['body_sha256'],
-                            'decision':'approved','blocking_issues':[],'evidence':evidence},
+                            'decision':'approved','blocking_issues':[],'evidence':evidence,
+                            'scope':'actual-cut-causality/v1'},
             'music_credits':plan['film'].get('music_credits',[]),'sound_credits':list(sound_credits),
             'script':{'sha256':digest,'edition':'实剪台本','note':'按最终剪辑工程整理。对白时码使用已核原声所在的镜头区间。',
                       'sources':origin,'scenes':script}}
-
-
-def schedule_director_trials(agent,db,project,mix_id,plan,timeline,state):
-    planned={shot['id']:shot['direction']['cut_trial'] for scene in plan['scenes']
-             for shot in scene['shots'] if shot.get('direction',{}).get('cut_trial')}
-    if not planned:
-        return
-    tasks=state.setdefault('cut_trials',{})
-    for clip in timeline['segments'][1:]:
-        shot=clip['shot_id']
-        if shot not in planned or shot in tasks:
-            continue
-        frame=round(clip['timeline_in']*24)
-        try:
-            tasks[shot]=enqueue(agent,db,project,'direct-cut',{'mix_id':mix_id,
-                'cut_frame':frame,'objective':planned[shot]})
-        except ValueError as exc:
-            tasks[shot]={'state':'input-invalid','mix_id':mix_id,'cut_frame':frame,'error':str(exc)}
 
 
 def deliver(agent,db,project,ident,spec,plan,assembly,out,state):
@@ -812,32 +1020,64 @@ def deliver(agent,db,project,ident,spec,plan,assembly,out,state):
     media=verified(agent,assembled)
     timeline_path=verified(agent,assembled,'timeline','timeline_sha256')
     timeline=json.loads(timeline_path.read_text())
-    duration=float(agent.probe(media)['format']['duration'])
+    metadata=agent.probe(media)
+    picture=next(v for v in metadata['streams'] if v['codec_type']=='video')
+    if picture['avg_frame_rate']!='24/1' and 'frame_clock_from' not in assembled:
+        source=json.loads(assembly['inputs'])
+        state['assembly']=enqueue(agent,db,project,'film-mix',{
+            'request':source['request'],'request_sha256':source['request_sha256'],
+            'frame_clock_from':assembly['id']},[assembly['id']])
+        defer(out,state,'正在校正成片的音画时间线')
+    duration=float(metadata['format']['duration'])
     cut_type=CUT_TYPES[spec['format']]
     if (spec['format']=='feature' and duration<=600) or (spec['format']=='story' and duration<300):
         stop(out,state,'实际剪辑时长未达要求',{'actual':duration,'min_seconds':600 if spec['format']=='feature' else 300,
                                                     'media':str(media),'sha256':assembled['artifact_sha256']})
-    schedule_director_trials(agent,db,project,assembly['id'],plan,timeline,state)
-    if 'checks' not in state:
-        state['checks']=key_questions(agent,plan,timeline,cut_type,out)
-    by_id={c['shot_id']:(i,c) for i,c in enumerate(timeline['segments'])}
+    query=review_cut_context(plan,timeline,cut_type,spec.get('options',{}).get('review_direction',''))
+    state['checks']=key_questions(agent,query,out)
+    by_id={c['shot_id']:c for c in timeline['segments']}
     checks=state.setdefault('review_jobs',{})
-    digest=assembled['artifact_sha256']
-    for check in state['checks']:
-        role=check['role']
-        if role in checks:
-            continue
-        index,clip=by_id[check['shot']]
-        start=max(0,round(clip['timeline_in']*24)-36)
-        stop_at=min(agent.frame_count(media),round(clip['timeline_out']*24)+36)
-        request={'source':str(media),'frames':[start,stop_at],'question':check['question']}
-        if clip['native_dialogue']:
-            expected=next(s['dialogue'] for scene in plan['scenes'] for s in scene['shots'] if s['id']==clip['shot_id'])
-            request['dialogue']={'source_frames':[round(clip['timeline_in']*24),round(clip['timeline_out']*24)],
-                                 'text':expected}
-        checks[role]=enqueue(agent,db,project,'review-event',request)
     followups=state.setdefault('review_followups',{})
     paired=state.setdefault('review_paired_evidence',{})
+    adaptations=state.setdefault('editorial_adaptations',{})
+    reused=state.setdefault('review_window_reuse',{})
+    digest=assembled['artifact_sha256']
+    frames=agent.frame_count(media)
+    roles={check['role'] for check in state['checks']}
+    for entries in (checks,followups,paired,adaptations,reused):
+        for role in entries.keys()-roles:
+            del entries[role]
+    for check in state['checks']:
+        role=check['role']
+        clip=by_id[check['shot']]
+        start=max(0,round(clip['timeline_in']*24)-36)
+        stop_at=min(frames,round(clip['timeline_out']*24)+36)
+        request={'source':str(media),'frames':[start,stop_at],'question':check['question']}
+        if clip.get('dialogue_receipt') and clip.get('spoken_dialogue'):
+            request['recorded_line']=clip['spoken_dialogue']
+        elif clip['native_dialogue']:
+            expected=clip.get('spoken_dialogue') or next(s['dialogue'] for scene in plan['scenes']
+                                                         for s in scene['shots'] if s['id']==clip['shot_id'])
+            request['dialogue']={'source_frames':[round(clip['timeline_in']*24),round(clip['timeline_out']*24)],
+                                 'text':expected}
+        if role in checks:
+            previous=job(db,checks[role])
+            inputs=json.loads(previous['inputs'])
+            if all(inputs.get(key)==request.get(key) for key in ('frames','question','recorded_line','dialogue')):
+                if inputs.get('source_sha256')==digest:
+                    reused.pop(role,None)
+                    continue
+                binding=reused.get(role,{})
+                if binding.get('review_job')==previous['id'] and binding.get('current_sha256')==digest:
+                    continue
+                if not (followups.get(role) or paired.get(role) or adaptations.get(role)):
+                    binding=review_window_reuse(agent,previous,request,media,digest,out)
+                    if binding:
+                        reused[role]=binding
+                        continue
+        for entries in (followups,paired,adaptations,reused):
+            entries.pop(role,None)
+        checks[role]=enqueue(agent,db,project,'review-event',request)
     additional=[x for x in [*followups.values(),*paired.values()] if isinstance(x,str)]
     if any(job(db,k)['state'] in ACTIVE for k in [*checks.values(),*additional]):
         defer(out,state,'正在核对正片关键因果')
@@ -852,37 +1092,36 @@ def deliver(agent,db,project,ident,spec,plan,assembly,out,state):
             continue
         proof=json.loads(verified(agent,result(reviewed)).read_text())
         source_inputs=json.loads(reviewed['inputs'])
-        if (proof['finding']=='uncertain' and proof['source_sha256']==digest and role not in followups):
-            request=second_look(agent,proof,source_inputs['frames'])
+        if (proof['finding']=='uncertain' and proof['source_sha256']==digest
+                and role not in followups and role not in paired):
+            request=adjacent_dialogue_evidence(plan,timeline,check['shot'],check['question'],
+                                                frames,[proof])
+            if not request or len(request['question'])>500:
+                clip=by_id[check['shot']]
+                line=source_inputs.get('recorded_line')
+                dialogue=({'source_frames':[round(clip['timeline_in']*24),round(clip['timeline_out']*24)],
+                           'text':line} if line else None)
+                request=second_look(agent,proof,source_inputs['frames'],dialogue=dialogue)
+                if request and line and 'dialogue' not in request:
+                    request['recorded_line']=line
             followups[role]=(enqueue(agent,db,project,'review-event',{'source':str(media),**request}) if request else None)
             if request:
                 defer(out,state,'正在提取疑点的实际连续音画')
-        prior=proof
         final_review=reviewed
-        if child:=followups.get(role):
-            revised=job(db,child)
-            if revised['state']!='completed':
-                issues[role]=explain(agent,revised)
+        if identifier:=paired.get(role) or followups.get(role):
+            final_review=job(db,identifier)
+            if final_review['state']!='completed':
+                issues[role]=explain(agent,final_review)
                 continue
-            proof=json.loads(verified(agent,result(revised)).read_text())
-            final_review=revised
-        if proof['finding']=='uncertain' and proof['source_sha256']==digest and role not in paired:
-            extra=adjacent_dialogue_evidence(plan,timeline,check['shot'],check['question'],
-                                              agent.frame_count(media),[prior,proof])
-            if extra and len(extra['question'])<=500:
-                paired[role]=enqueue(agent,db,project,'review-event',{'source':str(media),**extra})
-                defer(out,state,'正在合看切点上下的实拍动作与同期对白')
-            paired[role]=None
-        if identifier:=paired.get(role):
-            together=job(db,identifier)
-            if together['state']!='completed':
-                issues[role]=explain(agent,together)
-                continue
-            proof=json.loads(verified(agent,result(together)).read_text())
-            final_review=together
-        if (proof['source_sha256']!=digest or proof['finding']!='supported'
-                or any('audio' in reviewed and not reviewed['audio']['exact'] for reviewed in (prior,proof))):
-            adapted=editorial_review(agent,db,project,plan,check,proof,prior,final_review,media,digest,state,out,timeline=timeline)
+            proof=json.loads(verified(agent,result(final_review)).read_text())
+        binding=reused.get(role,{})
+        same_window=(binding.get('review_job')==final_review['id']
+                     and binding.get('current_sha256')==digest
+                     and binding.get('source_sha256')==proof['source_sha256']
+                     and binding.get('clip_sha256')==proof.get('clip_sha256'))
+        if ((proof['source_sha256']!=digest and not same_window) or proof['finding']!='supported'
+                or ('audio' in proof and not speech_line_usable(proof['audio']))):
+            adapted=editorial_review(agent,db,project,plan,check,proof,final_review,media,digest,state,out,timeline=timeline)
             if adapted is None:
                 issues[role]={'actual':proof,'adaptation':state.get('editorial_adaptations',{}).get(role)}
                 continue
@@ -901,10 +1140,12 @@ def deliver(agent,db,project,ident,spec,plan,assembly,out,state):
         body_with_captions['viewer_captions']=rows
         body_timeline=out/'body-timeline-with-captions.json'
         write_receipt(body_timeline,body_with_captions)
-    if 'packaged' not in state:
-        state['packaged']=enqueue(agent,db,project,'film-package',{
-            'media':str(media),'media_sha256':digest,'timeline':str(body_timeline),
-            'timeline_sha256':fingerprint(body_timeline),'brand':masters(agent.WORKSPACE)}, [assembly['id']])
+    package_request={'media':str(media),'media_sha256':digest,'timeline':str(body_timeline),
+                     'timeline_sha256':fingerprint(body_timeline),'brand':masters(agent.WORKSPACE)}
+    previous_package=job(db,state['packaged']) if 'packaged' in state else None
+    if not previous_package or json.loads(previous_package['inputs'])!=package_request:
+        state['packaged']=enqueue(agent,db,project,'film-package',package_request,[assembly['id']])
+        state.pop('packaged_edit',None)
     packaged=job(db,state['packaged'])
     if packaged['state'] in ACTIVE:
         defer(out,state,'正在添加 Readify 片头片尾并逐帧核对成片')
@@ -935,18 +1176,42 @@ def deliver(agent,db,project,ident,spec,plan,assembly,out,state):
         link=out/filename
         if not link.exists():
             link.hardlink_to(src)
-        if fingerprint(link)!=fingerprint(src):
+        if not link.samefile(src) and fingerprint(link)!=fingerprint(src):
             raise ValueError('已归档成片或工程与验收版本不同。')
     registered=agent.register_production_edition(db,project,ident,spec['format'],out/'film.mp4',
         timeline_path,out/'openfilm.zip')
+    state.pop('hold',None)
+    quality_report = out/'quality-notes.json'
+    clips_by_id = {clip['shot_id']: clip for clip in timeline['segments']}
+    notes = []
+    for entry in state.get('quality_notes', {}).values():
+        clip = clips_by_id.get(entry.get('replaced_by', entry['shot']))
+        if clip and clip['sha256'] == entry['media_sha256']:
+            notes.append({**entry, 'interval_seconds': [clip['timeline_in'], clip['timeline_out']]})
+    write_receipt(quality_report, {'film_sha256': digest, 'notes': notes})
+    delivery={'media':str(out/'film.mp4'),'media_sha256':digest,
+                       'quality_report':str(quality_report),'quality_report_sha256':fingerprint(quality_report),
+                       'edit_project':str(out/'openfilm.zip'),'edit_project_sha256':result(edit)['sha256'],
+                       'duration':duration,'edition_id':registered['id'],'timeline':str(timeline_path),
+                       'readify_package':str(proof),'readify_version':verified_brand['version']}
+    if package.get('captions'):
+        captions=verified(agent,package,'captions','captions_sha256')
+        target=out/'captions.srt'
+        if not target.is_file():
+            target.hardlink_to(captions)
+        if fingerprint(target)!=package['captions_sha256']:
+            raise ValueError('正式字幕与影片时码版本不一致。')
+        delivery.update(captions=str(target),captions_sha256=package['captions_sha256'])
+    state['delivery']=delivery
     if spec.get('publish',True):
+        report(out,state,'成片和工程已验收，正在准备放映')
         slug=f'{project[:51]}-{ident[:16]}'
         folder=agent.ROOT/'studio-data/screenings'/slug
         folder.mkdir(parents=True,exist_ok=True)
         target=folder/'film.mp4'
         if not target.exists():
             target.hardlink_to(media)
-        if fingerprint(target)!=digest:
+        if not target.samefile(media) and fingerprint(target)!=digest:
             raise ValueError('待发布成片与审核版本不同。')
         edition=folder/'edition.json'
         if not edition.exists():
@@ -971,27 +1236,5 @@ def deliver(agent,db,project,ident,spec,plan,assembly,out,state):
             stop(out,state,'放映资料未通过',explain(agent,release))
         promote(edition,project,cut_type,digest)
         state['screening']=slug
-    state.pop('hold',None)
-    quality_report = out/'quality-notes.json'
-    clips_by_id = {clip['shot_id']: clip for clip in timeline['segments']}
-    notes = []
-    for entry in state.get('quality_notes', {}).values():
-        clip = clips_by_id.get(entry.get('replaced_by', entry['shot']))
-        if clip and clip['sha256'] == entry['media_sha256']:
-            notes.append({**entry, 'interval_seconds': [clip['timeline_in'], clip['timeline_out']]})
-    write_receipt(quality_report, {'film_sha256': digest, 'notes': notes})
-    state['delivery']={'media':str(out/'film.mp4'),'media_sha256':digest,
-                       'quality_report':str(quality_report),'quality_report_sha256':fingerprint(quality_report),
-                       'edit_project':str(out/'openfilm.zip'),'edit_project_sha256':fingerprint(archive),
-                       'duration':duration,'edition_id':registered['id'],'timeline':str(timeline_path),
-                       'readify_package':str(proof),'readify_version':verified_brand['version']}
-    if package.get('captions'):
-        captions=verified(agent,package,'captions','captions_sha256')
-        target=out/'captions.srt'
-        if not target.is_file():
-            target.hardlink_to(captions)
-        if fingerprint(target)!=package['captions_sha256']:
-            raise ValueError('正式字幕与影片时码版本不一致。')
-        state['delivery'].update(captions=str(target),captions_sha256=package['captions_sha256'])
-    return {**report(out,state,'交付完成'),**state['delivery'],
+    return {**report(out,state,'交付完成'),
             **({'screening':state['screening']} if 'screening' in state else {})}

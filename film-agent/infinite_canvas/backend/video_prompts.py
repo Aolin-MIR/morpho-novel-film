@@ -63,6 +63,12 @@ STEPS = [
 ]
 
 
+def normalize_visual_direction(value):
+    if not isinstance(value, str) or len(value.strip()) > 1600:
+        raise ValueError('全片画风须为最多 1600 字的文字。')
+    return value.strip()
+
+
 def options(value, *, default_style='cinema'):
     if not isinstance(value, dict):
         raise ValueError('视频提示词选项无效。')
@@ -88,6 +94,9 @@ def options(value, *, default_style='cinema'):
         raise ValueError('场景范围无效。')
     if result['scope'] == 'selected' and not result['scene_ids']:
         raise ValueError('请至少选择一个场景。')
+    if 'visual_direction' in value:
+        if direction := normalize_visual_direction(value['visual_direction']):
+            result['visual_direction'] = direction
     if 'expressive_direction' in value:
         if type(value['expressive_direction']) is not bool:
             raise ValueError('导演表现力开关须为开或关。')
@@ -202,6 +211,10 @@ def compile_prompt(shot, settings, bible):
     return body
 
 
+SHOT_TEXT_FIELDS = ('beat', 'source_excerpt', 'first_frame', 'last_frame', 'action', 'camera',
+                    'timing', 'lighting', 'sound', 'continuity', 'transition', 'quality_check')
+
+
 def validate_shots(raw, scene, settings, asset_ids):
     shots = raw.get('shots')
     if not isinstance(shots, list) or not shots:
@@ -210,8 +223,7 @@ def validate_shots(raw, scene, settings, asset_ids):
     for index, shot in enumerate(shots, 1):
         if not isinstance(shot, dict):
             raise ValueError('镜头结构无效。')
-        for key in ('beat', 'source_excerpt', 'first_frame', 'last_frame', 'action', 'camera', 'timing',
-                    'lighting', 'sound', 'continuity', 'transition', 'quality_check'):
+        for key in SHOT_TEXT_FIELDS:
             shot[key] = text_field(shot, key)
         if shot['source_excerpt'] not in script:
             raise ValueError('镜头引用未匹配剧本原文，已停止保存，避免凭空改写。')

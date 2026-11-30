@@ -38,8 +38,8 @@ def submit_film(monkeypatch, tmp_path, count):
     return path, plan, identifiers[0]
 
 
-@pytest.mark.parametrize('count,briefs', [(1, 0), (2, 1)])
-def test_start_film_and_resume_keep_reference_and_only_rank_a_choice(tmp_path, monkeypatch, count, briefs):
+@pytest.mark.parametrize('count', [1, 2])
+def test_start_film_reuses_references_and_explicit_rank(tmp_path, monkeypatch, count):
     path, plan, ident = submit_film(monkeypatch, tmp_path, count)
     out = tmp_path / 'artifacts' / 'example' / ident
     out.mkdir(parents=True)
@@ -50,26 +50,27 @@ def test_start_film_and_resume_keep_reference_and_only_rank_a_choice(tmp_path, m
             with pytest.raises(Pending, match='正在制作参考'):
                 agent.execute(db, row, json.loads(row['inputs']), out)
         kinds = [r[0] for r in db.execute('select kind from jobs')]
-        assert kinds.count('film-checklist-brief') == briefs
+        assert 'film-checklist-brief' not in kinds
         assert kinds.count('film-reference') == 1
-        if briefs:
+        if count == 2:
             shots = {s['id']:s for s in plan['scenes'][0]['shots']}
             state = json.loads((out/'project-state.json').read_text())
-            child = state['production_brief']
+            child = agent.submit(db, {'kind':'film-checklist-brief','project':'example',
+                'inputs':{'production':ident,'plan':str(path),'plan_sha256':fingerprint(path)}})
             proof = out/'brief.json'
             proof.write_text(json.dumps({'production': ident,'plan_sha256':fingerprint(path),
                                   'priorities':['s1'],'items':{'s1':{'why':'door','check':'opens'}}}))
             with db:
                 db.execute("update jobs set state='completed', result=? where id=?",
                     (json.dumps({'artifact': str(proof),'artifact_sha256':fingerprint(proof)}),child))
-            ranked = production_order(agent,db,'example',ident,state,out,plan,path,shots,reuse=shots)
+            ranked = production_order(agent,db,'example',ident,state,out,plan,path,shots)
             assert ranked == ['s1','s0'] and state['checklist_decisions']['priority']['job'] == child
             path.write_text(path.read_text()+'\n')
-            ranked = production_order(agent,db,'example',ident,state,out,plan,path,shots,reuse={'s1'})
+            ranked = production_order(agent,db,'example',ident,state,out,plan,path,shots)
             assert ranked == list(shots) and 'production_brief' not in state
             assert 'priority' not in state['checklist_decisions']
             production_order(agent,db,'example',ident,state,out,plan,path,shots)
-            assert state['production_brief'] != child
+            assert 'production_brief' not in state
     finally:
         db.close()
 

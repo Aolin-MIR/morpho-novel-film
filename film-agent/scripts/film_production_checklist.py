@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from film_edges import write_receipt
+from film_speech import speech_usable
 from media_segments import fingerprint
 
 SCHEMA = 'film-production-checklist/v1'
@@ -11,8 +12,8 @@ STAGES = (
     ('source', '原著与目标', (), ('EPUB',)),
     ('writing', '台本与导演规格', ('source',), ('story-plan',)),
     ('assets', '人物、场景与道具', ('writing',), ('film-reference', 'editorial-asset')),
-    ('shoot', '拍摄与程序画面', ('assets',), ('render', 'media-tool-build', 'media-tool-apply')),
-    ('sound', '对白、旁白、环境与配乐', ('writing',), ('dialogue-evidence', 'film-narration', 'film-mix')),
+    ('shoot', '拍摄与程序画面', ('assets',), ('render', 'film-checklist-brief', 'media-tool-build', 'media-tool-apply')),
+    ('sound', '对白、旁白、环境与配乐', ('writing',), ('dialogue-evidence', 'dialogue-equivalence', 'film-narration', 'film-mix')),
     ('edit', '剪辑、转场与合成', ('shoot', 'sound'), ('film-mix', 'direct-cut', 'timeline-patch')),
     ('review', '关键因果与声画验收', ('edit',), ('review-event', 'review-av', 'verify-timeline-patch')),
     ('delivery', '成片、可编辑工程与放映', ('review',), ('film-package', 'openfilm', 'publish-screening')),
@@ -30,7 +31,7 @@ def skill():
 def _metadata(data):
     return {key:data[key] for key in (
         'artifact','artifact_sha256','sha256','timeline','timeline_sha256','spoken_words_match',
-        'transcripts_exact','verification_sha256','duration','finding') if key in data}
+        'transcripts_exact','semantic_decision','verification_sha256','duration','finding') if key in data}
 
 
 def _job_map(db, project, identifiers):
@@ -66,7 +67,7 @@ def _stage_status(evidence):
     states={entry['state'] for entry in evidence}
     if states & ACTIVE:
         return '进行中'
-    if (states & FAILED or any(row.get('spoken_words_match') is False
+    if (states & FAILED or any((row.get('spoken_words_match') is False and not speech_usable(row))
                                or row.get('finding') in {'contradicted','uncertain'} for row in evidence)):
         return '有待处理项'
     return '产物已登记'
@@ -91,7 +92,7 @@ def _scene_units(plan, state, jobs):
                 status='待处理'
             elif capture:
                 if capture['state']=='completed':
-                    status='回片待核原声' if voice and not (speech and speech.get('spoken_words_match')
+                    status='回片待核原声' if voice and not (speech and speech_usable(speech)
                                                           and speech['state']=='completed') else '已回片'
                 else:
                     status='拍摄中' if capture['state'] in ACTIVE else '待处理'
@@ -115,7 +116,7 @@ def snapshot(db, row, spec, out, state):
         'writing':('plan','runtime_extension','production_brief'),
         'assets':('references',),
         'shoot':('renders','speaker_reframes','performance_reframes'),
-        'sound':('speech','narration_job'),
+        'sound':('speech','speech_equivalence','narration_job'),
         'edit':('assembly','cut_trials','cut_actions'),
         'review':('review_jobs','review_followups','review_paired_evidence'),
         'delivery':('packaged','packaged_edit','publish'),
@@ -241,8 +242,8 @@ def run_brief(agent, db, row, inputs, out):
     return {'artifact':str(receipt),'artifact_sha256':fingerprint(receipt)}
 
 
-def production_order(agent, db, project, production, state, out, plan, plan_file, shots, *, reuse=()):
-    from film_project import enqueue, job, result, verified
+def production_order(agent, db, project, production, state, out, plan, plan_file, shots):
+    from film_project import job, result, verified
 
     source_sha256=fingerprint(plan_file)
     plan_units(out,plan,source_sha256)
@@ -251,12 +252,14 @@ def production_order(agent, db, project, production, state, out, plan, plan_file
         state.get('checklist_decisions', {}).pop('priority', None)
         state['brief_scope'] = source_sha256
     if not state.get('production_brief'):
-        # Existing renders already own their queue positions. Reused takes never enter capture.
-        pending = shots.keys() - state.get('renders', {}).keys() - set(reuse)
-        if len(pending) < 2:
+        # A locked shooting list already has an order. Consume a separate brief only if requested.
+        brief=db.execute("""SELECT id FROM jobs
+            WHERE project=? AND kind='film-checklist-brief' AND state='completed'
+              AND json_extract(inputs,'$.production')=? AND json_extract(inputs,'$.plan_sha256')=?
+            ORDER BY rowid DESC LIMIT 1""",(project,production,source_sha256)).fetchone()
+        if brief is None:
             return list(shots)
-        state['production_brief'] = enqueue(agent, db, project, 'film-checklist-brief', {
-            'production': production, 'plan': str(plan_file), 'plan_sha256': source_sha256})
+        state['production_brief']=brief['id']
     child=job(db,state['production_brief'])
     if child['state']!='completed':
         return list(shots)

@@ -171,7 +171,7 @@ def duck_at(windows, level):
     return f"volume='1-{1 - level:.4f}*({'+'.join(dips)})':eval=frame"
 
 
-def mix_score(source, output, entries, sound_entries=(), *, speech_windows=None):
+def mix_score(source, output, entries, sound_entries=(), *, speech_windows=None, lossless=False):
     command = ['ffmpeg', '-v', 'error', '-nostdin', '-y', '-i', str(source)]
     filters = []
     for index, (path, start, duration, source_start) in enumerate(entries, 1):
@@ -204,7 +204,8 @@ def mix_score(source, output, entries, sound_entries=(), *, speech_windows=None)
         mix = legacy_mix(filters, tracks, len(entries))
     filters.append(mix + 'apad=pad_dur=0.005,alimiter=limit=0.84:attack=5:level=false,atrim=start=0.005,asetpts=PTS-STARTPTS[final]')
     command += ['-filter_complex', ';'.join(filters), '-map', '0:v:0', '-map', '[final]',
-                '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', str(output)]
+                '-c:v', 'copy', '-c:a', 'alac' if lossless else 'aac',
+                *([] if lossless else ['-b:a', '192k']), '-movflags', '+faststart', str(output)]
     try:
         subprocess.run(command, check=True, capture_output=True, timeout=300)
     except subprocess.SubprocessError as exc:

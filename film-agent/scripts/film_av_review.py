@@ -63,11 +63,13 @@ def compact(source,start,stop,clip,soundtrack):
                  '-vf','scale=640:-2','-c:v','libx264','-crf','22','-preset','veryfast','-threads','2',
                  '-c:a','aac','-b:a','112k','-ar','48000','-movflags','+faststart',str(clip)],
                 check=True,capture_output=True,timeout=55)
-    extract_soundtrack(clip, soundtrack)
+    extract_soundtrack(source, soundtrack, start=start/FPS, duration=duration)
 
 
-def extract_soundtrack(clip, soundtrack):
-    run_command(['ffmpeg','-v','error','-nostdin','-y','-i',str(clip),'-map','0:a:0','-ar','24000',
+def extract_soundtrack(clip, soundtrack, *, start=0, duration=None):
+    window=['-t',str(duration)] if duration is not None else []
+    run_command(['ffmpeg','-v','error','-nostdin','-y','-ss',f'{start:.9f}','-i',str(clip),*window,
+                 '-map','0:a:0','-ar','24000',
                  '-ac','1','-c:a','pcm_s16le',str(soundtrack)],check=True,capture_output=True,timeout=25)
 
 
@@ -144,8 +146,12 @@ def check_report(answer,frames):
             or any(answer.get(name) not in choices for name,choices in DIMENSIONS.items())):
         raise ValueError('音画模型须分别输出发声人、同步、清晰度和语速观察。')
     rows=answer.get('observations')
-    if not isinstance(rows,list) or not 1<=len(rows)<=8 or not isinstance(answer.get('uncertain'),str):
-        raise ValueError('音画观察须附明确的证据时码和不确定项。')
+    if not isinstance(rows,list) or not rows:
+        raise ValueError('音画观察须附明确的证据时码。')
+    if answer.get('uncertain') is None:
+        answer['uncertain']=''
+    elif not isinstance(answer['uncertain'],str):
+        raise ValueError('不确定项如有内容须为文字。')
     start,stop=frames
     for row in rows:
         t=row.get('seconds') if isinstance(row,dict) else None
@@ -179,7 +185,8 @@ def inspect(agent,source,frames,question,out,*,expected=None,reference=None,focu
     if cut_frame_count(agent,clip)!=frames[1]-frames[0]:
         raise ValueError('音画证据帧数与真实时间线不一致。')
     evidence={'source':str(source),'source_sha256':fingerprint(source),'frames':frames,
-              'clip':str(clip),'clip_sha256':fingerprint(clip),'audio_sha256':fingerprint(audio),'focus':focus,
+              'clip':str(clip),'clip_sha256':fingerprint(clip),'clip_role':'preview',
+              'audio_sha256':fingerprint(audio),'focus':focus,
               'audio':str(audio),'measurements':measurements(audio),'expected':expected or {}}
     if reference is not None:
         evidence['same_picture_reference']=reference_offset(source,reference,frames)
@@ -188,7 +195,7 @@ def inspect(agent,source,frames,question,out,*,expected=None,reference=None,focu
     start,stop=frames
     from media_harness_shared.frames import STABLE_OCCLUSION_REVIEW
 
-    prompt=(STABLE_OCCLUSION_REVIEW + '\n你是短段审片工具。MP4 和 WAV 是同一时段，WAV 从该片段提取，不是第二段同期声。'
+    prompt=(STABLE_OCCLUSION_REVIEW + '\n你是短段审片工具。MP4 和 WAV 来自母片的同一时段，WAV 直接从母片原声提取。'
             '按片内秒数列出直接看见听见的证据，分开判断。轻微口形、多人同声或无法确定来源要标不确定。'
             '只拦与问题明确相关的矛盾。不用对白预期猜音画。如果没有对白，相关字段选 not_applicable 或 not_visible。'
             '返回 JSON {\"finding\":\"supported|contradicted|uncertain\",'
@@ -271,6 +278,43 @@ def reference_offset(source,reference,frames):
             'correlation':round(confidence,4),'reference_sha256':fingerprint(reference)}
 
 
+def resume_native_observations(source, frames, expected, out):
+    """Revalidate the complete provider response already saved for this original audio and video."""
+    target=out/'av-review.json'
+    if not target.is_file():
+        return None
+    evidence=json.loads(target.read_text())
+    if (evidence.get('source')!=str(source) or evidence.get('source_sha256')!=fingerprint(source)
+            or evidence.get('frames')!=frames or evidence.get('expected')!=expected or evidence.get('focus')!='av'):
+        return None
+    clip,audio=(out/'clip.mp4',out/'soundtrack.wav')
+    if (not clip.is_file() or not audio.is_file() or fingerprint(clip)!=evidence['clip_sha256']
+            or fingerprint(audio)!=evidence['audio_sha256']):
+        return None
+    provider=evidence.get('provider') or {}
+    if evidence.get('state')=='av-evidence' and provider.get('native_audio_input'):
+        return {**evidence,'review':check_report(evidence['review'],frames)}
+    for log in sorted((out/'debug').glob('run-*/events.jsonl'),reverse=True):
+        requests=set()
+        for line in log.read_text().splitlines():
+            entry=json.loads(line)
+            if (entry.get('event')=='av-review-request' and entry.get('model')==MODEL
+                    and entry.get('video')==evidence['clip_sha256'] and entry.get('audio')==evidence['audio_sha256']):
+                requests.add(entry['trace'])
+            if entry.get('event')!='av-review-response' or entry.get('trace') not in requests:
+                continue
+            usage=entry.get('usage') or {}
+            if not (usage.get('prompt_tokens_details') or {}).get('audio_tokens'):
+                continue
+            raw=entry['response']
+            match=re.fullmatch(r'\s*\x60{3}(?:json)?\s*(.*?)\s*\x60{3}\s*',raw,flags=re.S|re.I)
+            checked=reconcile_timing(check_report(json.loads(match[1] if match else raw),frames),evidence)
+            return {**evidence,'state':'av-evidence','review':checked,
+                    'provider':{'model':entry['model'],'trace':entry['trace'],'usage':usage,
+                                'native_audio_input':True,'replayed_original_response':True}}
+    return None
+
+
 def execute(agent,inputs,out):
     source=review_source(agent,inputs['source'])
     if fingerprint(source)!=inputs['source_sha256']:
@@ -280,10 +324,16 @@ def execute(agent,inputs,out):
         reference=review_source(agent,name)
         if fingerprint(reference)!=inputs['reference_sha256']:
             raise ValueError('音画相对时钟的基线已变更。')
-    agent.configure_text()
-    result=inspect(agent,source,inputs['frames'],inputs['question'],out,reference=reference,
-                   focus=inputs.get('focus','av'),review_model=inputs.get('review_model','configured'),
-                   expected={key:inputs[key] for key in ('expected_speaker','expected_line') if key in inputs})
+    expected={key:inputs[key] for key in ('expected_speaker','expected_line') if key in inputs}
+    replay=(resume_native_observations(source,inputs['frames'],expected,out)
+            if inputs.get('review_model')=='native-av' and reference is None else None)
     path=out/'av-review.json'
+    if replay is None:
+        agent.configure_text()
+        result=inspect(agent,source,inputs['frames'],inputs['question'],out,reference=reference,
+                       focus=inputs.get('focus','av'),review_model=inputs.get('review_model','configured'),expected=expected)
+    else:
+        result=replay
+        write_receipt(path,result)
     return {'artifact':str(path),'artifact_sha256':fingerprint(path),'finding':result['review']['finding'],
             'model':result['provider']['model']}

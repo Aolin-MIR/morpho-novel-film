@@ -2,6 +2,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+import re
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from media_segments import fingerprint
@@ -13,9 +14,14 @@ def registry(agent, project):
     return agent.ROOT / 'identity-locks' / f'{project}.json'
 
 
+def character_name(label):
+    name=re.split(r'[|｜]|(?<=[㐀-鿿])[-–—]', label, maxsplit=1)[0]
+    return name.strip()
+
+
 def matches(label, alias):
-    return label==alias or any(label.startswith(alias+marker) for marker in
-                                ('｜','（',' (','|','：',':','，','。',' '))
+    return (label==alias or character_name(label)==alias
+            or any(label.startswith(alias+marker) for marker in ('（',' (','：',':','，','。',' ')))
 
 
 def bind(agent, project, inputs):

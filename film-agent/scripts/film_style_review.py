@@ -43,6 +43,12 @@ def inspect(agent, db, row, inputs, out):
     if not 0.5 <= duration <= 30:
         raise ValueError('风格抽查只接受一条已渲染完成的镜头。')
     render_inputs=json.loads(source['inputs'])
+    medium=profile['visual_medium']
+    if name:=render_inputs.get('shot_contract'):
+        path=agent.personal_file(name)
+        if scoped_medium:=json.loads(path.read_text()).get('film_visual_medium'):
+            verified(agent,{'path':name,'sha256':render_inputs['source_versions'][name]},'path','sha256')
+            medium=scoped_medium
     reference_paths={agent.reference_source(ref) for ref in render_inputs.get('references',[])}
     references=[entry for entry in profile['approved_references'].values() if entry['path'] in reference_paths]
     # A previous take can be used as a comparison even when it used none of the approved plates.
@@ -55,12 +61,12 @@ def inspect(agent, db, row, inputs, out):
     agent.configure_text()
     answer=generate_json(
         '只校准首镜的美术媒介与身份。先给原画/身份参考，随后是实际回片抽帧。'
-        '写清能在图上区分油画与实拍的具体笔触、材质边缘或光泽证据。'
+        '写清画面是否符合本版媒介，引用具体笔触、材质边缘、光泽或光线证据。'
         '脸在画面里不够清楚时用 not_visible。只有实际可见的人物脸部结构与本镜使用的身份参考冲突才评 drift。'
         '图样只用来判断画风和可见身份。禁止据此判动作时序、口型或成片质量。'
         '返回 JSON {"medium":"matches|drift|uncertain","identity":"matches|drift|not_visible",'
         '"evidence":"具体图号和实际所见","adjustment":"明确漂移时提供一条具体拍摄约束，其他情况填空"}。'
-        +agent.json_text({'medium':profile['visual_medium'],'reference_roles':[entry['kind'] for entry in references],
+        +agent.json_text({'medium':medium,'reference_roles':[entry['kind'] for entry in references],
                          'time_seconds':frames}),2000,images=diagrams)
     if (answer.get('medium') not in {'matches','drift','uncertain'}
             or answer.get('identity') not in {'matches','drift','not_visible'}
@@ -131,6 +137,7 @@ def redesign(agent, db, row, inputs, out):
             or fingerprint(contract_path) != render_inputs['source_versions'][str(contract_path)]):
         raise ValueError('回片或其拍摄规格与审片证据不一致。')
     contract = json.loads(contract_path.read_text())
+    medium = contract.get('film_visual_medium', profile['visual_medium'])
     original_paths = [agent.reference_source(item) for item in render_inputs['references']]
     references = [entry for entry in profile['approved_references'].values() if entry['path'] in original_paths]
     methods = [name for name in METHODS if name not in {item.get('method') for item in previous}]
@@ -176,7 +183,7 @@ def redesign(agent, db, row, inputs, out):
             '返回 JSON {"method":"paint-opening|change-camera|continue-with-note|hold",'
             '"evidence":"时码、画面依据和换法或留用的理由",'
             '"instruction":"可直接执行的改法，或在交付记录写明的问题和复验范围"}。'
-            + agent.json_text({'available': allowed, 'media': profile['visual_medium'],
+            + agent.json_text({'available': allowed, 'media': medium,
                                'shots': review_data, 'prior': previous, 'current': contract}), 2400,
             images=diagrams)
         if (not isinstance(answer, dict) or answer.get('method') not in {*allowed, 'hold'}
@@ -206,7 +213,7 @@ def redesign(agent, db, row, inputs, out):
               'including skin, wardrobe, background and objects. Depict the exact opening instant before '
               'the performance changes posture, contact, gaze or prop ownership. '
               'No labels, graphic border or overlays. '
-              + agent.json_text({'look': profile['visual_medium'], 'opening': contract['opening']}))
+              + agent.json_text({'look': medium, 'opening': contract['opening']}))
     write_receipt(out / 'opening-brief.json', {'prompt': prompt, 'source_media': current['media_sha256'],
                                                'opening_at_seconds': 0, 'identity_reanchored': anchor != start})
     generate_reference_image(agent, plate_path, prompt, 1152, 640, source_image=anchor)
@@ -217,7 +224,7 @@ def redesign(agent, db, row, inputs, out):
         'people 只允许 none、distant、readable。须辨认脸时给原图 1152x640 的像素脸框。'
         '返回 JSON {\"usable\":true或false,\"evidence\":\"可见依据\",\"people\":\"none|distant|readable\",'
         '\"face_boxes\":[[左,上,右,下]]}。'
-        + agent.json_text({'medium': profile['visual_medium'], 'opening': contract['opening']}),
+        + agent.json_text({'medium': medium, 'opening': contract['opening']}),
         1900, images=[*diagrams, reference_sample(plate_path)])
     if (not isinstance(check, dict) or type(check.get('usable')) is not bool
             or not isinstance(check.get('evidence'), str) or not check['evidence'].strip()):
