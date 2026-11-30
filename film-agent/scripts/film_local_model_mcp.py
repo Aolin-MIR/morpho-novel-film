@@ -19,7 +19,7 @@ if DSW_WORKSPACE.is_dir():
     sys.path.append(str(DSW_WORKSPACE))
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
-from media_harness_shared import aesthetics, diagnostics, image_cutout, mcp_media, qwen_mcp, trend_research
+from media_harness_shared import aesthetics, audio_post, diagnostics, image_cutout, mcp_media, qwen_mcp, trend_research
 
 MODEL = 'Qwen/Qwen3.8-27B-FP8'
 DRAFT = 'incoai/Qwen3.8-27B-DFlash2'
@@ -69,6 +69,8 @@ MEDIA_TOOLS = {
                              needs_workspace=True),
     'probe_audio': shared_tool('probe_audio', mcp_media.PROBE_DESCRIPTION, mcp_media.PROBE_SCHEMA,
                                needs_workspace=True),
+    'apply_voice_reverb': shared_tool('apply_voice_reverb', audio_post.DESCRIPTION, audio_post.SCHEMA,
+                                      needs_workspace=True),
     'search_audio_library': shared_tool('search_audio_library', mcp_media.SEARCH_DESCRIPTION,
                                         mcp_media.SEARCH_SCHEMA),
     'audition_audio_library': shared_tool('audition_audio_library', mcp_media.AUDITION_DESCRIPTION,
@@ -321,6 +323,9 @@ def call_shared_media(root, name, arguments):
         return image_cutout.for_workspace(workspace, **inputs)
     if name == 'probe_audio':
         return mcp_media.probe_for_workspace(workspace, **inputs)
+
+    if name == 'apply_voice_reverb':
+        return audio_post.reverb_for_workspace(workspace, **inputs)
 
     from film_shared_foley import recording_catalogue
 
