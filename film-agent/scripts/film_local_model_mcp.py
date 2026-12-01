@@ -19,7 +19,7 @@ if DSW_WORKSPACE.is_dir():
     sys.path.append(str(DSW_WORKSPACE))
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / 'infinite_canvas' / 'backend'))
-from media_harness_shared import aesthetics, audio_post, diagnostics, image_cutout, mcp_media, qwen_mcp, trend_research
+from media_harness_shared import aesthetics, diagnostics, image_cutout, mcp_media, qwen_mcp, reference_media, trend_research
 
 MODEL = 'Qwen/Qwen3.8-27B-FP8'
 DRAFT = 'incoai/Qwen3.8-27B-DFlash2'
@@ -62,15 +62,18 @@ def shared_tool(name, description, schema, *, needs_workspace=False):
     return {'name': name, 'description': description, 'inputSchema': schema}
 
 
+# Spatial voice reverb is enabled for book-video editing. Film production is on hold for this tool.
 MEDIA_TOOLS = {
+    **reference_media.workspace_tools(),
     image_cutout.TOOL: shared_tool(image_cutout.TOOL, image_cutout.DESCRIPTION, image_cutout.SCHEMA,
                                    needs_workspace=True),
     'check_tts': shared_tool('check_tts', mcp_media.TTS_DESCRIPTION, mcp_media.TTS_SCHEMA,
                              needs_workspace=True),
+    'project_recovery_status': shared_tool('project_recovery_status',
+        '只读查看原影片停在哪个工序，核对是否已有新的已验证依赖可以从该任务续跑。',
+        mcp_media.tool_schema({}, ()), needs_workspace=True),
     'probe_audio': shared_tool('probe_audio', mcp_media.PROBE_DESCRIPTION, mcp_media.PROBE_SCHEMA,
                                needs_workspace=True),
-    'apply_voice_reverb': shared_tool('apply_voice_reverb', audio_post.DESCRIPTION, audio_post.SCHEMA,
-                                      needs_workspace=True),
     'search_audio_library': shared_tool('search_audio_library', mcp_media.SEARCH_DESCRIPTION,
                                         mcp_media.SEARCH_SCHEMA),
     'audition_audio_library': shared_tool('audition_audio_library', mcp_media.AUDITION_DESCRIPTION,
@@ -315,6 +318,9 @@ def project_workspace(root, workspace):
 
 def call_shared_media(root, name, arguments):
     inputs = dict(arguments)
+    if name in reference_media.TOOLS:
+        scope = project_workspace(root, inputs.pop("workspace")) if name in reference_media.SCOPED else None
+        return reference_media.call(name, inputs, workspace=scope)
     if name != 'search_audio_library':
         workspace = project_workspace(root, inputs.pop('workspace'))
     if name == 'check_tts':
@@ -323,9 +329,6 @@ def call_shared_media(root, name, arguments):
         return image_cutout.for_workspace(workspace, **inputs)
     if name == 'probe_audio':
         return mcp_media.probe_for_workspace(workspace, **inputs)
-
-    if name == 'apply_voice_reverb':
-        return audio_post.reverb_for_workspace(workspace, **inputs)
 
     from film_shared_foley import recording_catalogue
 
@@ -345,6 +348,10 @@ def call(root, name, arguments):
         return qwen_mcp.call(name, arguments)
     if name in trend_research.TOOLS:
         return trend_research.call(name, arguments)
+    if name == 'project_recovery_status':
+        from film_project_recovery import inspect
+
+        return inspect(root, project_workspace(root, arguments["workspace"]))
     if name in MEDIA_TOOLS:
         return call_shared_media(root, name, arguments)
     if name in EVIDENCE_TOOLS:

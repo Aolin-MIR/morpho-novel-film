@@ -36,35 +36,16 @@ def test_existing_mcp_lists_case_and_media_tools(root):
     by_name = {row["name"]: row for row in result["tools"]}
     assert set(by_name) == {
         "local_model_status", "film_segment_draft", "film_hold_advice",
-        "check_tts", "probe_audio", "search_audio_library", "audition_audio_library", "apply_voice_reverb",
+        "check_tts", "probe_audio", "search_audio_library", "audition_audio_library",
         "film_aesthetics", "image_aesthetics", "qwen_request",
-        "research_recent_trends", "find_task_files", "read_task_file", "inspect_task_media",
+        "research_recent_trends", "project_recovery_status", "find_task_files", "read_task_file", "inspect_task_media", film_mcp.image_cutout.TOOL,
+        "search_materials", "use_reference_image", "submit_illustration_job", "illustration_job_status",
     }
     assert by_name["check_tts"]["inputSchema"]["required"] == ["workspace", "audio", "expected"]
     assert by_name["check_tts"]["inputSchema"]["properties"]["gpu"] == (
         film_mcp.mcp_media.TTS_SCHEMA["properties"]["gpu"]
     )
     assert by_name["film_hold_advice"]["inputSchema"]["properties"] == film_mcp.HOLD_FIELDS
-    assert by_name["apply_voice_reverb"]["inputSchema"]["required"] == ["workspace", "audio", "space"]
-
-
-def test_reverb_passes_the_original_task_scope_to_the_shared_tool(root, monkeypatch):
-    scope = root / "artifacts" / "sample" / ("f" * 24)
-    scope.mkdir()
-
-    def apply(workspace, *, audio, space, end, output):
-        assert workspace == scope
-        assert (audio, space, end, output) == ("voice/source.wav", "stone-hall", 1.5, "wet")
-        return {"audio": str(scope / "audio-effects/wet.wav"), "output": output}
-
-    monkeypatch.setattr(film_mcp, "complete", forbid_model)
-    monkeypatch.setattr(film_mcp.audio_post, "reverb_for_workspace", apply)
-    result = rpc(root, "apply_voice_reverb", {
-        "workspace": str(scope.relative_to(root)), "audio": "voice/source.wav",
-        "space": "stone-hall", "end": 1.5, "output": "wet",
-    })
-    assert result["isError"] is False
-    assert result["structuredContent"]["result"]["output"] == "wet"
 
 
 @pytest.mark.parametrize("workspace", ("artifacts/sample", "morpho-project", "film-task"))
@@ -181,3 +162,56 @@ def test_aesthetic_mcp_reports_a_wrong_medium_instead_of_substituting(root, monk
     result = rpc(root, "image_aesthetics", {"concept_ids": ["20"]})
     assert result["isError"] is True
     assert result["structuredContent"]["status"] == "error"
+
+
+def test_project_recovery_requires_fresh_bound_media_and_one_dispatch(root, monkeypatch):
+    from hashlib import sha256
+    import json
+    import sqlite3
+
+    import film_project_recovery as recovery
+
+    project = root / "artifacts" / "sample"
+    ident = "a" * 24
+    parent = project / ident
+    parent.mkdir()
+    child = project / "b"
+    child.mkdir()
+    asset = child / "dialogue.json"
+    actual = b'{"line":"validated"}'
+    digest = sha256(actual).hexdigest()
+    early = "2026-11-30T12:00:00+00:00"
+    late = "2026-11-30T12:05:00+00:00"
+    issue = {"job":"b","step":"dialogue-evidence","actual":"原声缺少关键一句"}
+    (parent / "project-state.json").write_text(json.dumps(
+        {"hold":{"reason":"缺少材料","evidence":{"shot":issue}}}))
+    with sqlite3.connect(root / "queue.sqlite3") as db:
+        db.execute("""CREATE TABLE jobs (id TEXT,project TEXT,state TEXT,kind TEXT,
+                      updated_at TEXT,result TEXT,error TEXT)""")
+        db.execute("CREATE TABLE project_poll (job_id TEXT)")
+        db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)",
+                   (ident,"sample","blocked","film-project",early,"{}","待原声"))
+        db.execute("INSERT INTO jobs VALUES (?,?,?,?,?,?,?)",
+                   ("b","sample","completed","dialogue-evidence",late,
+                    json.dumps({"artifact":str(asset),"artifact_sha256":digest}),None))
+    def inspect():
+        answer = rpc(root, "project_recovery_status", {"workspace":str(parent)})
+        assert not answer["isError"], answer
+        return answer["structuredContent"]["result"]
+    assert "recovery_proof" not in inspect()
+    asset.write_bytes(b"broken")
+    assert "recovery_proof" not in inspect()
+    asset.write_bytes(actual)
+    proof = inspect()
+    assert proof["issues"][0]["reason"] == "原声缺少关键一句"
+    assert proof["recovery_proof"]["evidence"][0]["sha256"] == digest
+    (root / "manual-queue-pause.json").write_text("{}")
+    assert "recovery_proof" not in inspect()
+    (root / "manual-queue-pause.json").unlink()
+    monkeypatch.setattr(recovery,"active_worker",lambda path: True)
+    with recovery.connection(root,write=True) as db:
+        with pytest.raises(ValueError):
+            recovery.resume(db,root,ident,"old-case")
+        assert recovery.resume(db,root,ident,proof["case"]) == {"state":"queued","native_id":ident}
+        with pytest.raises(ValueError):
+            recovery.resume(db,root,ident,proof["case"])
