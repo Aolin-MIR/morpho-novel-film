@@ -9,7 +9,8 @@ import sqlite3
 import sys
 
 sys.path.append("/mnt/AIRSSD/user_workspace/liaolin2")
-from media_harness_shared.artifact_receipts import verify_artifact
+from media_harness_shared.artifact_receipts import ArtifactMismatch, verify_artifact
+from media_harness_shared.media_io import source_signature
 from media_harness_shared.repair import automatic_recovery, case_digest, recovery_proof
 
 JOB = re.compile(r"[0-9a-f]{24}")
@@ -29,7 +30,7 @@ def read(path):
         return {}
 
 
-def status(db, root, ident, project=None):
+def status(db, root, ident, project=None, *, verify=verify_artifact):
     if not JOB.fullmatch(ident):
         raise ValueError("请选择原电影制作编号。")
     row = db.execute("""SELECT * FROM jobs WHERE id=? AND kind='film-project'""", (ident,)).fetchone()
@@ -72,16 +73,20 @@ def status(db, root, ident, project=None):
                            (dependency, row["project"])).fetchone()
         if not child or not child["result"]:
             continue
-        if datetime.fromisoformat(child["updated_at"]) <= datetime.fromisoformat(row["updated_at"]):
-            continue
-        produced = json.loads(child["result"])
-        path = produced.get("artifact")
-        digest = produced.get("artifact_sha256") or (produced.get("sha256") if child["kind"] == "render" else None)
-        earlier = issue.get("result") or {}
-        if not path or not digest or digest == (earlier.get("artifact_sha256") or earlier.get("sha256")):
-            continue
         try:
-            verify_artifact(path, digest, root=directory.parent, reject_symlink=True)
+            changed_at = datetime.fromisoformat(child["updated_at"])
+            held_at = datetime.fromisoformat(row["updated_at"])
+            produced = json.loads(child["result"])
+            if not isinstance(produced, dict):
+                continue
+            path = produced.get("artifact")
+            digest = produced.get("artifact_sha256") or (produced.get("sha256") if child["kind"] == "render" else None)
+            earlier = issue.get("result")
+            prior_digest = (earlier.get("artifact_sha256") or earlier.get("sha256")) if isinstance(earlier, dict) else None
+            if (not path or not digest or digest == prior_digest or changed_at < held_at
+                    or changed_at == held_at and not prior_digest):
+                continue
+            verify(path, digest, root=directory.parent, reject_symlink=True)
         except (OSError, TypeError, ValueError):
             continue
         proof.append({"kind": "completed_dependency", "native_id": ident, "dependency": dependency, "sha256": digest})
@@ -95,10 +100,28 @@ def status(db, root, ident, project=None):
 
 
 def resume(db, root, ident, case):
+    files = {}
+
+    def bind_file(path, digest, *, root, reject_symlink):
+        candidate = root / path
+        signature = source_signature(candidate)
+        verify_artifact(path, digest, root=root, reject_symlink=reject_symlink)
+        if source_signature(candidate) != signature:
+            raise ArtifactMismatch("电影依赖在核验期间已变化。")
+        files[candidate, digest] = signature
+
+    def unchanged(path, digest, *, root, reject_symlink):
+        candidate = root / path
+        if candidate.is_symlink() or files.get((candidate,digest)) != source_signature(candidate):
+            raise ArtifactMismatch("电影依赖在派单期间已变化。")
+
+    current = status(db, root, ident, verify=bind_file)
+    if not case or current.get("case") != case:
+        raise ValueError("原影片的依赖证据或队列状态已变化。")
     with db:
         db.execute("BEGIN IMMEDIATE")
-        current = status(db, root, ident)
-        if not case or current.get("case") != case:
+        confirmed = status(db, root, ident, verify=unchanged)
+        if confirmed.get("case") != case:
             raise ValueError("原影片的依赖证据或队列状态已变化。")
         if not active_worker(root):
             raise ValueError("原电影项目 worker 尚未在线。")
@@ -111,7 +134,17 @@ def resume(db, root, ident, case):
 def active_worker(root):
     worker = read(root / ".project-worker.json")
     pid = worker.get("pid")
-    return type(pid) is int and pid > 0 and Path(f"/proc/{pid}").is_dir()
+    if type(pid) is not int or pid <= 0:
+        return False
+    process = Path("/proc") / str(pid)
+    try:
+        command = (process / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        if len(command) < 4 or command[-2:] != [b"work", b"project"]:
+            return False
+        script = (process / "cwd").resolve(strict=True) / command[-3].decode()
+        return script.resolve(strict=True) == root / "code/scripts/dsw_film_agent.py"
+    except (OSError, UnicodeError):
+        return False
 
 
 def inspect(root, workspace):

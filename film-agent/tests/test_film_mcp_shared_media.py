@@ -205,11 +205,24 @@ def test_project_recovery_requires_fresh_bound_media_and_one_dispatch(root, monk
     proof = inspect()
     assert proof["issues"][0]["reason"] == "原声缺少关键一句"
     assert proof["recovery_proof"]["evidence"][0]["sha256"] == digest
+    with sqlite3.connect(root / "queue.sqlite3") as db:
+        db.execute("UPDATE jobs SET updated_at=? WHERE id='b'", (early,))
+    assert "recovery_proof" not in inspect()
+    issue["result"] = {"artifact_sha256":"e"*64}
+    (parent / "project-state.json").write_text(json.dumps(
+        {"hold":{"reason":"缺少材料","evidence":{"shot":issue}}}))
+    proof = inspect()
+    assert proof["recovery_proof"]["evidence"][0]["sha256"] == digest
     (root / "manual-queue-pause.json").write_text("{}")
     assert "recovery_proof" not in inspect()
     (root / "manual-queue-pause.json").unlink()
     monkeypatch.setattr(recovery,"active_worker",lambda path: True)
     with recovery.connection(root,write=True) as db:
+        original = recovery.verify_artifact
+        def outside_queue_transaction(*args, **kwargs):
+            assert not db.in_transaction
+            return original(*args, **kwargs)
+        monkeypatch.setattr(recovery,"verify_artifact",outside_queue_transaction)
         with pytest.raises(ValueError):
             recovery.resume(db,root,ident,"old-case")
         assert recovery.resume(db,root,ident,proof["case"]) == {"state":"queued","native_id":ident}
